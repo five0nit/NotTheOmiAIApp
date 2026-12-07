@@ -1,0 +1,201 @@
+{
+  "schema": 1,
+  "artifacts": [
+    {
+      "name": "sherpa-onnx-2.0.1.aar",
+      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-2.0.1.aar",
+      "sha256": "a8d09d1d32f3eb8520482c6d3d43fae674681c5b050385967c70a3c2c9bf0ee7",
+      "bytes": 49441341,
+      "group": "android"
+    },
+    {
+      "name": "sherpa-onnx-native-lib-linux-x64-2.0.1.jar",
+      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-native-lib-linux-x64-2.0.1.jar",
+      "sha256": "744330a68a7024d9412f029c23b06f847b8444787c94e5118e0fdaf1b4b2cb3f",
+      "bytes": 10417663,
+      "group": "host"
+    },
+    {
+      "name": "segmentation.int8.onnx",
+      "url": "https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/9403a6902bb58e3d5ae8c7e77c3422de279db2e0/model.int8.onnx",
+      "sha256": "d582f4b4c6b48205de7e0643c57df0df5615a3c176189be3fc461e9d18827b5d",
+      "bytes": 1540506,
+      "group": "model"
+    },
+    {
+      "name": "campplus.onnx",
+      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
+      "sha256": "aa3cfc16963a10586a9393f5035d6d6b57e98d358b347f80c2a30bf4f00ceba2",
+      "bytes": 28281164,
+      "group": "model"
+    },
+    {
+      "name": "kotlin-stdlib-2.2.0.jar",
+      "url": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/2.2.0/kotlin-stdlib-2.2.0.jar",
+      "sha256": "65d12d85a3b865c160db9147851712a64b10dadd68b22eea22a95bf8a8670dca",
+      "bytes": 1750373,
+      "group": "android"
+    },
+    {
+      "name": "sherpa-onnx-LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/af2d8d81dbfa61c4cea4c568da78f3982edca005/LICENSE",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "bytes": 11358,
+      "group": "license"
+    },
+    {
+      "name": "pyannote3-LICENSE.txt",
+      "url": "https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/9403a6902bb58e3d5ae8c7e77c3422de279db2e0/LICENSE",
+      "sha256": "14d7016ad68e7394d6e6b78d96cc2ae431c905287b89674cfdf021e79e62b8ba",
+      "bytes": 1061,
+      "group": "license"
+    },
+    {
+      "name": "campplus-MODEL-CARD.md",
+      "url": "https://modelscope.cn/api/v1/models/iic/speech_campplus_sv_zh_en_16k-common_advanced/repo?Revision=v1.0.0&FilePath=README.md",
+      "sha256": "5cc4c68f2f5afc255564493686f2a22370ac86f86ba02117989fc5a39a6aff0a",
+      "bytes": 5969,
+      "group": "license"
+    },
+    {
+      "name": "campplus-Apache-2.0.txt",
+      "url": "https://raw.githubusercontent.com/modelscope/3D-Speaker/main/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+      "bytes": 11357,
+      "group": "license"
+    },
+    {
+      "name": "onnxruntime-LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/microsoft/onnxruntime/v1.28.2/LICENSE",
+      "sha256": "2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c",
+      "bytes": 1073,
+      "group": "license"
+    },
+    {
+      "name": "onnxruntime-ThirdPartyNotices.txt",
+      "url": "https://raw.githubusercontent.com/microsoft/onnxruntime/v1.28.2/ThirdPartyNotices.txt",
+      "sha256": "0e07b95f3a8d6230037707c5c4a2b554d12c4cb67369669ac255635528ffcee2",
+      "bytes": 325054,
+      "group": "license"
+    },
+    {
+      "name": "kotlin-LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/JetBrains/kotlin/v2.2.0/license/LICENSE.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "bytes": 11358,
+      "group": "license"
+    },
+    {
+      "name": "kotlin-NOTICE.txt",
+      "url": "https://raw.githubusercontent.com/JetBrains/kotlin/v2.2.0/license/NOTICE.txt",
+      "sha256": "0b09a83d3ef7795c7dec65e815866597c066c53898f2852a76599b8f5552941a",
+      "bytes": 482,
+      "group": "license"
+    },
+    {
+      "name": "kaldi-native-fbank-LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/csukuangfj/kaldi-native-fbank/v1.22.4/LICENSE",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "bytes": 11358,
+      "group": "license"
+    },
+    {
+      "name": "kaldi-decoder-LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/k2-fsa/kaldi-decoder/v0.3.0/LICENSE",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "bytes": 11358,
+      "group": "license"
+    },
+    {
+      "name": "utf8proc-LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/JuliaStrings/utf8proc/v2.12.0/LICENSE.md",
+      "sha256": "3b510150d34f248a221bb88e1d811238d6c6c18b51231822c42974c39bb07256",
+      "bytes": 5125,
+      "group": "license"
+    },
+    {
+      "name": "simple-sentencepiece-LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/pkufool/simple-sentencepiece/v0.7/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+      "bytes": 11357,
+      "group": "license"
+    },
+    {
+      "name": "json-LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/nlohmann/json/v3.12.0/LICENSE.MIT",
+      "sha256": "46a65cffd1ea955132d95a8dd921640714a8d6b537d2e4e482d31145ae95b603",
+      "bytes": 1076,
+      "group": "license"
+    },
+    {
+      "name": "hclust-LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/csukuangfj/hclust-cpp/2026-02-25/LICENSE",
+      "sha256": "e361d842da1d290351860ad6dcce2673a1e42e4f873a3ae1ff4eb92c6adaa882",
+      "bytes": 1483,
+      "group": "license"
+    },
+    {
+      "name": "kaldifst-LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/k2-fsa/kaldifst/v1.8.0/LICENSE",
+      "sha256": "a682d6efd1ee5dee08a8e405c233c2c198ea70ae0718129daa83ab58cfe31c5d",
+      "bytes": 11728,
+      "group": "license"
+    },
+    {
+      "name": "ES2004a.rttm",
+      "url": "https://raw.githubusercontent.com/pyannote/AMI-diarization-setup/67c2d539286e89f68952d5dcf83912bd9f01dfae/only_words/rttms/test/ES2004a.rttm",
+      "sha256": "9869c6146c2fd9595403edb36c2caeda65c12ffa2c0af4ce48d6814b673fd5a9",
+      "bytes": 14796,
+      "group": "fixture"
+    },
+    {
+      "name": "ES2004a.Mix-Headset.wav",
+      "url": "https://groups.inf.ed.ac.uk/ami/AMICorpusMirror/amicorpus/ES2004a/audio/ES2004a.Mix-Headset.wav",
+      "sha256": "3e2560b19bee6952c7c7ce041b0f1ea8a7ea9468044c4eea79d2a2c67e24ab0f",
+      "bytes": 33579394,
+      "group": "fixture"
+    },
+    {
+      "name": "ami-license.html",
+      "url": "https://groups.inf.ed.ac.uk/ami/corpus/license.shtml",
+      "sha256": "2b5328846c1db44dad89e473ae74a7497ff2a637efaceb83a2d45148eb5db5a6",
+      "bytes": 30267,
+      "group": "fixture"
+    },
+    {
+      "name": "kissfft-COPYING.txt",
+      "url": "https://raw.githubusercontent.com/mborgerding/kissfft/febd4caeed32e33ad8b2e0bb5ea77542c40f18ec/COPYING",
+      "sha256": "a2840585f8411be8e6826a31ef15ae65c950bd74a2437a73b013398a934ad0c6",
+      "bytes": 246,
+      "group": "license"
+    },
+    {
+      "name": "kissfft-BSD-3-Clause.txt",
+      "url": "https://raw.githubusercontent.com/mborgerding/kissfft/febd4caeed32e33ad8b2e0bb5ea77542c40f18ec/LICENSES/BSD-3-Clause",
+      "sha256": "4d6bcab46f27d6d0c878e8305d4bdcfe040d52bf6656b9771f04c9fb9902c0ed",
+      "bytes": 1830,
+      "group": "license"
+    },
+    {
+      "name": "openfst-COPYING.txt",
+      "url": "https://raw.githubusercontent.com/csukuangfj/openfst/v1.8.5-2026-04-10/COPYING",
+      "sha256": "4300529197035fd3452350718a0b8cee984e9412c9932d7f35fcde849fc97a4b",
+      "bytes": 559,
+      "group": "license"
+    },
+    {
+      "name": "eigen-MPL-2.0.txt",
+      "url": "https://gitlab.com/libeigen/eigen/-/raw/3.4.0/COPYING.MPL2",
+      "sha256": "fab3dd6bdab226f1c08630b1dd917e11fcb4ec5e1e020e2c16f83a0a13863e85",
+      "bytes": 16726,
+      "group": "license"
+    },
+    {
+      "name": "eigen-README-licenses.txt",
+      "url": "https://gitlab.com/libeigen/eigen/-/raw/3.4.0/COPYING.README",
+      "sha256": "c83230b770f17ef1386ea1fd3681271dd98aa93646bdbfb5bff3a1b7050fff9d",
+      "bytes": 779,
+      "group": "license"
+    }
+  ]
+}

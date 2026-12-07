@@ -37,6 +37,14 @@ STUBS['android/app/Activity.java'] = '''package android.app; public class Activi
 }'''
 STUBS['app/nottheomi/ai/MainActivity.java'] = 'package app.nottheomi.ai; public final class MainActivity extends android.app.Activity {\n' + activity_dump + '\n}'
 STUBS.update({
+'app/nottheomi/ai/Soundboard.java': '''package app.nottheomi.ai; public final class Soundboard {
+ public static int plays,event;
+ public static String playMapping(android.content.Context context,int value){plays++;event=value;return "Recorded fixture requested";}
+}''',
+'app/nottheomi/ai/SpeechPlayback.java': '''package app.nottheomi.ai; public final class SpeechPlayback {
+ public static int plays,event;
+ public static String playMapping(android.content.Context context,int value){plays++;event=value;return "Speech fixture requested";}
+}''',
 'app/nottheomi/ai/ButtonActions.java': '''package app.nottheomi.ai; public final class ButtonActions {
  public static int launches, media;
  public static long configuration;
@@ -57,21 +65,22 @@ STUBS.update({
 'android/os/PowerManager.java': '''package android.os; public class PowerManager {
  public static final int PARTIAL_WAKE_LOCK=1; public static volatile int held,acquires,expirations;
  public static volatile long acquiredAt,expiresAt; public static volatile WakeLock instance;
- public WakeLock newWakeLock(int type,String tag){instance=new WakeLock();return instance;}
+ public WakeLock newWakeLock(int type,String tag){instance=new WakeLock(tag.endsWith(":incoming-call"));return instance;}
  public static class WakeLock {
-  private boolean acquired;
+  private boolean acquired; private long expiry; private final boolean call;
+  WakeLock(boolean call){this.call=call;}
   public void setReferenceCounted(boolean value){if(value)throw new AssertionError("reference-counted wake lease");}
-  public synchronized boolean isHeld(){if(acquired&&SystemClock.elapsedRealtime()>=expiresAt){acquired=false;held--;expirations++;}return acquired;}
+  public synchronized boolean isHeld(){if(acquired&&SystemClock.elapsedRealtime()>=expiry){acquired=false;held--;expirations++;}return acquired;}
   public synchronized void acquire(long timeout){
-   if(timeout!=600000L)throw new AssertionError("wake lease must stay bounded to ten minutes");
-   if(!isHeld())held++;acquired=true;acquiredAt=SystemClock.elapsedRealtime();expiresAt=acquiredAt+timeout;acquires++;
+   if(call?(timeout<=0||timeout>180000L):timeout!=600000L)throw new AssertionError("wake lease must stay bounded");
+   if(!isHeld())held++;acquired=true;acquiredAt=SystemClock.elapsedRealtime();expiry=expiresAt=acquiredAt+timeout;acquires++;
   }
   public synchronized void release(){if(isHeld())held--;acquired=false;}
  }
 }''',
 'android/Manifest.java': '''package android; public class Manifest {public static class permission {
  public static final String RECORD_AUDIO="record",BLUETOOTH_CONNECT="connect",BLUETOOTH_SCAN="scan",
- BLUETOOTH="bluetooth",BLUETOOTH_ADMIN="admin",ACCESS_FINE_LOCATION="location";
+ BLUETOOTH="bluetooth",BLUETOOTH_ADMIN="admin",ACCESS_FINE_LOCATION="location",READ_PHONE_STATE="phone";
 }}''',
 'android/bluetooth/BluetoothAdapter.java': '''package android.bluetooth; public class BluetoothAdapter {
  public static boolean checkBluetoothAddress(String s){return s!=null&&s.matches("([0-9A-F]{2}:){5}[0-9A-F]{2}");}
@@ -79,9 +88,54 @@ STUBS.update({
 'android/content/SharedPreferences.java': '''package android.content; public class SharedPreferences {
  public static final java.util.Map<String,String> values=new java.util.concurrent.ConcurrentHashMap<>();
  public String getString(String key,String def){return values.getOrDefault(key,def);}
+ public static final java.util.Map<String,Object> booleans=new java.util.concurrent.ConcurrentHashMap<>();
+ public boolean getBoolean(String key,boolean def){Object value=booleans.get(key);return value==null?def:(Boolean)value;}
+ public Editor edit(){return new Editor();}
+ public static class Editor {private final java.util.Map<String,Object> pending=new java.util.HashMap<>();
+ public Editor putBoolean(String key,boolean value){pending.put(key,value);return this;}
+ public void apply(){booleans.putAll(pending);}}
+}''',
+'android/telephony/SubscriptionInfo.java': '''package android.telephony; public class SubscriptionInfo {
+ private final int id; public SubscriptionInfo(int id){this.id=id;} public int getSubscriptionId(){return id;}
+}''',
+'android/telephony/SubscriptionManager.java': '''package android.telephony; public class SubscriptionManager {
+ public static java.util.List<SubscriptionInfo> active=new java.util.ArrayList<>(java.util.List.of(new SubscriptionInfo(1)));
+ public static boolean fail;
+ public java.util.List<SubscriptionInfo> getActiveSubscriptionInfoList(){if(fail)throw new SecurityException("fixture subscriptions denial");return active;}
+}''',
+'android/telephony/PhoneStateListener.java': '''package android.telephony; public class PhoneStateListener {
+ public static final int LISTEN_NONE=0,LISTEN_CALL_STATE=32;
+ public void onCallStateChanged(int state,String number){}
+}''',
+'android/telephony/TelephonyManager.java': '''package android.telephony; public class TelephonyManager {
+ public static final String ACTION_PHONE_STATE_CHANGED="android.intent.action.PHONE_STATE";
+ public static final int CALL_STATE_IDLE=0,CALL_STATE_RINGING=1,CALL_STATE_OFFHOOK=2;
+ public static volatile int state,reads,aggregateReads,aggregateState;
+ public static volatile boolean fail;
+ public static final java.util.Map<Integer,Integer> states=new java.util.HashMap<>();
+ public static final java.util.Map<Integer,PhoneStateListener> listeners=new java.util.HashMap<>();
+ public static final java.util.List<Integer> queried=new java.util.ArrayList<>();
+ private int id=-1;
+ public int getCallState(){aggregateReads++;return aggregateState;}
+ public TelephonyManager createForSubscriptionId(int id){TelephonyManager p=new TelephonyManager();p.id=id;return p;}
+ public int getCallStateForSubscription(){reads++;queried.add(id);if(fail)throw new SecurityException("fixture denial");if(id<0)throw new AssertionError("unscoped state read");return states.getOrDefault(id,state);}
+ public void listen(PhoneStateListener listener,int events){
+  if(events==PhoneStateListener.LISTEN_NONE){listeners.remove(id,listener);return;}
+  if(fail)throw new SecurityException("fixture listener denial");
+  if(id<0||events!=PhoneStateListener.LISTEN_CALL_STATE)throw new AssertionError("unscoped listener");
+  listeners.put(id,listener);listener.onCallStateChanged(states.getOrDefault(id,state),"private-fixture-ignored");
+ }
+ public static void emit(int id,int value){states.put(id,value);PhoneStateListener l=listeners.get(id);if(l!=null)l.onCallStateChanged(value,"private-fixture-ignored");}
+}''',
+'android/content/BroadcastReceiver.java': '''package android.content; public abstract class BroadcastReceiver {
+ public abstract void onReceive(Context context,Intent intent);
 }''',
 'android/content/Context.java': '''package android.content; public class Context {
  public static final int MODE_PRIVATE=0; public static String denied;
+ public java.io.File getNoBackupFilesDir(){return new java.io.File(System.getProperty("omi.fixture.dir"),"no-backup");}
+ public Object startService(Intent intent){return new Object();}
+ public Object startForegroundService(Intent intent){return new Object();}
+ public Context getApplicationContext(){return this;}
  public static final java.util.Set<String> checked=java.util.concurrent.ConcurrentHashMap.newKeySet();
  public int checkSelfPermission(String p){checked.add(p);return p.equals(denied)?-1:0;}
  public SharedPreferences getSharedPreferences(String n,int m){if(!n.equals("omi"))throw new AssertionError("prefs");return new SharedPreferences();}
@@ -99,8 +153,8 @@ STUBS.update({
 }''',
 'android/app/NotificationManager.java': '''package android.app; public class NotificationManager {
  public static final int IMPORTANCE_LOW=2,IMPORTANCE_NONE=0; public static boolean enabled=true; public static int importance=2;
- public static volatile int posts,attempts; public static volatile boolean failNext;
- public void createNotificationChannel(NotificationChannel c){} public void notify(int id,Notification n){attempts++;if(failNext){failNext=false;throw new IllegalStateException("injected notification failure");}posts++;}
+ public static volatile int posts,attempts; public static volatile boolean failNext,failChannel;
+ public void createNotificationChannel(NotificationChannel c){if(failChannel)throw new IllegalStateException("injected channel failure");} public void notify(int id,Notification n){attempts++;if(failNext){failNext=false;throw new IllegalStateException("injected notification failure");}posts++;}
  public boolean areNotificationsEnabled(){return enabled;}public NotificationChannel getNotificationChannel(String id){return new NotificationChannel(id,id,importance);}
 }''',
 'android/app/NotificationChannel.java': '''package android.app;public class NotificationChannel {
@@ -151,9 +205,12 @@ public class Recordings {
 STUBS['android/app/Service.java'] = STUBS['android/app/Service.java'].replace(
     'public void startForeground(int id,Notification n,int type){foregroundStarts++;}',
     'public void startForeground(int id,Notification n,int type){if(type!=16)throw new AssertionError("not connectedDevice FGS");foregroundStarts++;}')
-SCENARIOS = ['null_intent', 'permission', 'legacy_permission', 'no_microphone_permission',
+STUBS['android/app/Service.java'] = STUBS['android/app/Service.java'].replace('START_NOT_STICKY=2', 'START_STICKY=1, START_NOT_STICKY=2')
+for path in (ROOT / 'tests/omi-capture/stubs').rglob('*.java'):
+    STUBS[path.relative_to(ROOT / 'tests/omi-capture/stubs').as_posix()] = path.read_text()
+SCENARIOS = ['call_capture', 'call_controls', 'null_intent', 'permission', 'legacy_permission', 'no_microphone_permission',
  'notifications', 'notification_dedupe', 'channel_blocked', 'phone_busy', 'address', 'prepare_cancel', 'native_cancel', 'wake_late_prepare', 'wake_prepare_cancel',
- 'archive_bookmark', 'button_mapping', 'gap', 'overflow', 'queue_rejections', 'queue_prefix', 'queue_recovery',
+ 'archive_bookmark', 'button_mapping', 'tts_controls', 'gap', 'overflow', 'queue_rejections', 'queue_prefix', 'queue_recovery',
  'capacity_events', 'capacity_stop', 'capacity_controls', 'capacity_full_gap', 'capacity_near_gap', 'capacity_gap_controls', 'capacity_inflight_gap', 'capacity_repeat', 'capacity_invalid', 'capacity_storage',
  'rejection_bytes', 'rejection_events', 'rejection_null', 'rejection_empty', 'rejection_oversize', 'consumer_timing',
  'slow_asr', 'native_failure',
@@ -162,7 +219,8 @@ SCENARIOS = ['null_intent', 'permission', 'legacy_permission', 'no_microphone_pe
  'recovery_long_wait', 'recovery_long_stop', 'recovery_permission_loss', 'startup_timeout', 'repeated_gap', 'gap_speech_failure',
  'segment_drain', 'segment_no_empty', 'segment_bookmark_recovery', 'segment_finish_failure',
  'segment_create_failure', 'segment_marker_failure', 'segment_final_stall', 'segment_accept_stall', 'segment_overload_stall',
- 'speech_control_saturation', 'segment_warning_failure', 'streaming_partial', 'partial_cancel', 'gap_partial', 'retired_partial', 'start_failure', 'stop_accept_timeout', 'stop_final_timeout']
+ 'speech_control_saturation', 'segment_warning_failure', 'streaming_partial', 'partial_cancel', 'gap_partial', 'retired_partial', 'start_failure', 'stop_accept_timeout', 'stop_final_timeout',
+ 'storage_controls', 'storage_busy_start', 'storage_busy_controls', 'storage_live', 'soundboard_controls']
 import sys
 if sys.argv[1:]:
     unknown = set(sys.argv[1:]) - set(SCENARIOS)
@@ -180,9 +238,13 @@ with tempfile.TemporaryDirectory(prefix='hermes-verify-omi-capture-') as tmp:
         target.write_text(textwrap.dedent(content))
     subprocess.run(['javac', '--release', '17', '-d', str(classes),
         *map(str, java.rglob('*.java')), str(SOURCE / 'OmiCaptureService.java'), str(SOURCE / 'OmiPcmQueue.java'),
-        str(SOURCE / 'LiveTranscript.java'), str(SOURCE / 'ButtonEvent.java'),
+        str(SOURCE / 'LiveTranscript.java'), str(SOURCE / 'ButtonEvent.java'), str(SOURCE / 'HapticPatterns.java'),
+        str(SOURCE / 'CallVibrations.java'), str(SOURCE / 'NativeCallState.java'), str(SOURCE / 'PhoneCallReceiver.java'),
+        str(SOURCE / 'OmiControlsPersistence.java'),
         str(ROOT / 'tests/omi-capture/OmiBle.java'), str(ROOT / 'tests/omi-capture/OmiCaptureServiceHostTest.java')], check=True)
     for scenario in SCENARIOS:
-        subprocess.run(['java', '-cp', str(classes), 'app.nottheomi.ai.OmiCaptureServiceHostTest', scenario],
+        fixture = directory / scenario
+        fixture.mkdir()
+        subprocess.run(['java', f'-Domi.fixture.dir={fixture}', '-cp', str(classes), 'app.nottheomi.ai.OmiCaptureServiceHostTest', scenario],
             check=True, timeout=25)
     print(f'OmiCaptureService host PASS: {len(SCENARIOS)} scenarios (controlled doubles, not device acceptance).')

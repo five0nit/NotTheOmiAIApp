@@ -29,12 +29,12 @@ import java.util.List;
 public final class ButtonActions {
     static final String[] IDS = {"bookmark", "start", "stop", "toggle", "media_play_pause", "media_pause",
         "media_play", "media_next", "media_previous", "media_stop", "media_fast_forward", "media_rewind",
-        "media_volume_up", "media_volume_down", "media_mute", "shortcut", "flashlight", "smart", "pause_start", "ignore"};
+        "media_volume_up", "media_volume_down", "media_mute", "shortcut", "flashlight", "smart", "pause_start", "speak_text", "ignore"};
     static final String[] LABELS = {"Bookmark in transcript", "Start recording", "Stop & save",
         "Start / stop recording", "Play / pause music", "Pause music", "Play music", "Next track", "Previous track",
         "Stop music", "Fast-forward music", "Rewind music", "Media volume up", "Media volume down",
         "Mute / unmute media", "Phone shortcut", "Flashlight toggle",
-        "Smart: bookmark recording / play-pause idle", "Pause music → start recording", "No action"};
+        "Smart: bookmark recording / play-pause idle", "Pause music → start recording", "Speak saved text", "No action"};
     static final String[] PROFILE_IDS = {"everyday", "meeting", "music"};
     static final String[] PROFILE_LABELS = {"Everyday", "Meeting", "Music"};
     static final int[] GESTURES = {ButtonEvent.SINGLE, ButtonEvent.DOUBLE, ButtonEvent.TRIPLE,
@@ -111,6 +111,7 @@ public final class ButtonActions {
     // Process-local monotonic fence: even disable -> re-enable invalidates queued presses.
     private static long configurationGeneration;
     static synchronized long configurationGeneration() { return configurationGeneration; }
+    static synchronized void speechChanged() { configurationGeneration++; }
     static synchronized boolean setAction(Context context, int event, String id) {
         if (!gesture(event) || !IDS[index(id)].equals(id)) return false;
         if (!action(context, event).equals(id)) configurationGeneration++;

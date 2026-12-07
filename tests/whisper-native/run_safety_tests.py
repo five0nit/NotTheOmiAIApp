@@ -56,6 +56,7 @@ def main():
              "-o", temp / "libnottheomi-whisper.so"])
         run(["javac", "-encoding", "UTF-8", "-d", temp,
              ROOT / "app/src/main/java/app/nottheomi/ai/WhisperNative.java",
+             ROOT / "app/src/main/java/app/nottheomi/ai/TimedTranscript.java",
              TESTS / "NativeSafetyTest.java"])
         jni = run(["java", "-Xcheck:jni", f"-Djava.library.path={temp}", "-cp", temp,
                    "NativeSafetyTest"], timeout=30)

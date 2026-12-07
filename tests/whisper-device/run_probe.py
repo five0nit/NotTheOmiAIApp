@@ -22,12 +22,8 @@ def main():
     p.add_argument('--serial', required=True)
     p.add_argument('--abi', choices=['arm64-v8a', 'x86_64'], required=True)
     p.add_argument('--receipt', type=Path, required=True)
-    p.add_argument('--windows-temp', type=Path,
-                   help='WSL path to a Windows-accessible temp directory; required with adb.exe')
+    p.add_argument('--windows-temp', type=Path, help='Existing WSL path visible to Windows adb.exe')
     args = p.parse_args()
-    windows = args.adb.lower().endswith('.exe')
-    if windows and (args.windows_temp is None or not args.windows_temp.is_dir()):
-        p.error('--windows-temp must name an existing Windows-accessible directory when using adb.exe')
     sdk = Path(next(line.split('=', 1)[1] for line in (ROOT/'local.properties').read_text().splitlines() if line.startswith('sdk.dir=')))
     android = sdk/'platforms/android-34/android.jar'
     tools = sdk/'build-tools/34.0.0'
@@ -46,8 +42,11 @@ def main():
     if 'CaptureService' in services:
         raise RuntimeError('Active app capture service: postpone CPU benchmark')
     remote = '/data/local/tmp/nottheomi-whisper-probe-' + uuid.uuid4().hex
-    temp_root = str(args.windows_temp) if windows else None
-    sources = [ROOT/'app/src/main/java/app/nottheomi/ai'/f'{name}.java' for name in ['WhisperNative','WhisperModel','WhisperRecognizer']]
+    windows = args.adb.lower().endswith('.exe')
+    if windows and (args.windows_temp is None or not args.windows_temp.is_dir()):
+        p.error('--windows-temp must name an existing Windows-accessible directory for adb.exe')
+    temp_root = args.windows_temp if windows else None
+    sources = [ROOT/'app/src/main/java/app/nottheomi/ai'/f'{name}.java' for name in ['WhisperNative','WhisperModel','WhisperRecognizer','TimedTranscript']]
     sources += [ROOT/'tests/whisper-device/WhisperDeviceProbe.java']
     model = ROOT/'app/src/main/assets/ggml-small.en-q5_1.bin'
     native = ROOT/'app/src/main/jniLibs'/args.abi/'libnottheomi-whisper.so'

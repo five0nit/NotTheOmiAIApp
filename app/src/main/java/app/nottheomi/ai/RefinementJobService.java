@@ -30,13 +30,25 @@ public final class RefinementJobService extends JobService {
         }
     }
 
+    /** A pending manifest may outlive a failed scheduler/model startup. An explicit
+     * Library retry can reschedule it without resetting any encrypted checkpoint.
+     * This is only UI eligibility; schedule/onStartJob still enforce ownership.
+     */
+    public static boolean canRetryPending() {
+        synchronized (LOCK) { return owner == null && !capturing(); }
+    }
+
     /** Queue is in encrypted SQLite; scheduler requests may be safely repeated. */
     public static void schedule(Context context) {
         synchronized (LOCK) {
             if (owner != null) { owner.rescheduleRequested = true; return; }
             try {
                 JobScheduler scheduler = context.getSystemService(JobScheduler.class);
-                if (scheduler == null || capturing()) return;
+                if (capturing()) return;
+                if (scheduler == null) {
+                    setState("Whisper scheduling unavailable · retry in Library; drafts kept");
+                    return;
+                }
                 int result = scheduler.schedule(new JobInfo.Builder(JOB_ID,
                         new ComponentName(context, RefinementJobService.class))
                         .setRequiredNetworkType(JobInfo.NETWORK_TYPE_NONE)
@@ -45,15 +57,15 @@ public final class RefinementJobService extends JobService {
                         .setBackoffCriteria(30000L, JobInfo.BACKOFF_POLICY_EXPONENTIAL)
                         .build());
                 if (result != JobScheduler.RESULT_SUCCESS)
-                    setState("Whisper scheduling unavailable · reopen app to retry; drafts kept");
+                    setState("Whisper scheduling unavailable · retry in Library; drafts kept");
             } catch (RuntimeException unavailable) {
-                setState("Whisper scheduling unavailable · reopen app to retry; drafts kept");
+                setState("Whisper scheduling unavailable · retry in Library; drafts kept");
             }
         }
     }
 
     private static void setState(String value) { state = value; revision++; }
-    private static boolean capturing() { return CaptureService.active || OmiCaptureService.active; }
+    private static boolean capturing() { return CaptureService.active || OmiCaptureService.active || OmiStorageSession.busy(); }
 
     @Override public boolean onStartJob(JobParameters parameters) {
         synchronized (LOCK) {
@@ -93,16 +105,27 @@ public final class RefinementJobService extends JobService {
 
     private void runWork(Work work) {
         boolean retry = false;
+        boolean failureStatusUnsaved = false;
+        String passFailure = null;
+        String preparationStage = "private library access";
         try {
             if (work.shouldPause()) { retry = true; return; }
             Recordings store = Recordings.get(this);
             List<Recordings.Refinement> pending = store.pendingRefinements();
-            if (pending.isEmpty()) { setState("Saved transcripts up to date"); return; }
-            setState("Preparing Whisper for saved recordings");
-            String path = ModelInstaller.prepare(this, work::shouldPause).getAbsolutePath();
-            if (work.shouldPause()) { retry = true; return; }
-            work.model = new WhisperModel(path);
-            if (work.shouldPause()) { work.cancel(); retry = true; return; }
+            List<SpeakerStore.State> speakerJobs = store.pendingSpeakers();
+            if (pending.isEmpty() && speakerJobs.isEmpty()) { setState("Saved transcripts and speakers up to date"); return; }
+            boolean needsWhisper = !pending.isEmpty();
+            for (SpeakerStore.State job : speakerJobs) needsWhisper |= job.needsTiming();
+            if (needsWhisper) {
+                setState("Preparing Whisper for saved recordings");
+                preparationStage = "model preparation";
+                String path = ModelInstaller.prepare(this, work::shouldPause).getAbsolutePath();
+                if (work.shouldPause()) { retry = true; return; }
+                preparationStage = "native model initialization";
+                work.model = new WhisperModel(path);
+                if (work.shouldPause()) { work.cancel(); retry = true; return; }
+            }
+            preparationStage = "saved recording access";
             for (Recordings.Refinement entry : pending) {
                 if (work.shouldPause()) { retry = true; break; }
                 try {
@@ -110,6 +133,12 @@ public final class RefinementJobService extends JobService {
                     if (fresh == null || !"pending".equals(fresh.state)) continue;
                     setState("Refining saved transcript · live draft and audio available");
                     refine(store, fresh, work.model, work::shouldPause);
+                    Recordings.Refinement result = store.refinement(entry.id);
+                    if (result != null && "failed".equals(result.state)) {
+                        // Storage deliberately keeps the draft when every decoded batch
+                        // is blank. That is not evidence of a native engine exception.
+                        passFailure = "Whisper found no usable speech in a recording · draft and audio kept; retry in Library";
+                    }
                     revision++;
                 } catch (Exception | LinkageError failure) {
                     if (work.shouldPause() || failure instanceof RefinementEngine.Paused) {
@@ -117,17 +146,65 @@ public final class RefinementJobService extends JobService {
                         break;
                     }
                     // A failed item is not retried forever. The user can explicitly retry.
+                    passFailure = "Whisper refinement failed · live draft and audio kept; retry in Library";
                     try { store.failRefinement(entry.id); }
-                    catch (Exception missingOrDamaged) { /* Preserve original archive; no destructive repair. */ }
-                    setState("Whisper refinement failed · live draft and audio kept; retry in Library");
+                    catch (Exception missingOrDamaged) {
+                        // Do not loop over a still-pending item when even its small
+                        // failure update cannot be committed (for example low storage).
+                        failureStatusUnsaved = true;
+                        passFailure = "Whisper failed and its status could not be saved · originals kept; retry in Library";
+                    }
+                    setState(passFailure);
                 }
             }
-            if (!work.shouldPause() && !store.pendingRefinements().isEmpty()) retry = true;
+            // Existing recordings get a separate timed derivative. No plain/manual overwrite.
+            preparationStage = "saved speech timing";
+            for (SpeakerStore.State job : store.pendingSpeakers()) {
+                if (work.shouldPause()) { retry = true; break; }
+                if (!job.needsTiming()) continue;
+                try {
+                    setState("Timing saved speech for automatic speakers");
+                    if (work.model == null) throw new IllegalStateException("Timing model unavailable");
+                    SpeakerEngine.time(store, job, work.model, work::shouldPause);
+                } catch (Exception | LinkageError failure) {
+                    if (work.shouldPause() || failure instanceof RefinementEngine.Paused) { retry = true; break; }
+                    store.failSpeakers(job.id);
+                    passFailure = "Automatic speakers failed during timing · originals kept; retry in Library";
+                }
+            }
+            // Do not hold Whisper and sherpa simultaneously. The worker retains ownership
+            // until a bounded native call returns, even after capture has requested a pause.
+            if (work.model != null) { work.model.close(); work.model = null; }
+            if (!work.shouldPause()) {
+                preparationStage = "automatic speaker model";
+                List<SpeakerStore.State> ready = store.pendingSpeakers();
+                ready.removeIf(SpeakerStore.State::needsTiming);
+                if (!ready.isEmpty()) {
+                    setState("Finding recording-local speakers offline");
+                    try (DiarizationModel diarizer = new DiarizationModel(this, work::shouldPause)) {
+                        for (SpeakerStore.State job : ready) {
+                            if (work.shouldPause()) { retry = true; break; }
+                            try { SpeakerEngine.run(store, job, diarizer, work::shouldPause); revision++; }
+                            catch (Exception | LinkageError failure) {
+                                if (work.shouldPause() || failure instanceof RefinementEngine.Paused) { retry = true; break; }
+                                store.failSpeakers(job.id);
+                                passFailure = "Automatic speakers failed · originals kept; retry in Library";
+                            }
+                        }
+                    }
+                }
+            }
+            if (!work.shouldPause() && !failureStatusUnsaved &&
+                    (!store.pendingRefinements().isEmpty() || !store.pendingSpeakers().isEmpty())) retry = true;
             if (!retry && !work.shouldPause())
-                setState("Whisper pass finished · check each recording's transcript status");
+                setState(passFailure != null ? passFailure
+                        : "Whisper pass finished · check each recording's transcript status");
         } catch (Exception | LinkageError failure) {
             if (work.shouldPause()) retry = true;
-            else setState("Whisper unavailable · drafts and audio kept; reopen app to retry");
+            // Only fixed phase labels reach UI: exception messages can contain paths
+            // or private data. Pending work remains available for explicit retry.
+            else setState("Whisper unavailable during " + preparationStage
+                    + " · drafts and audio kept; retry in Library");
         } finally {
             // Native context belongs exclusively to this worker. Cancellation never frees it.
             if (work.model != null) {
@@ -141,9 +218,13 @@ public final class RefinementJobService extends JobService {
                     if (owner != work) return;
                     owner = null;
                     if (current == work) current = null;
-                    if (work.shouldPause()) setState("Whisper paused · queued until capture is idle");
+                    // Retry-button eligibility changes only when native ownership is
+                    // released. A prior error-status revision can reach UI sooner.
+                    revision++;
+                    boolean paused = work.shouldPause();
+                    if (paused) setState("Whisper paused · queued until capture is idle");
                     if (!work.platformStopped)
-                        jobFinished(work.parameters, reschedule || work.rescheduleRequested);
+                        jobFinished(work.parameters, reschedule || work.rescheduleRequested || paused);
                 }
             });
         }
@@ -151,11 +232,11 @@ public final class RefinementJobService extends JobService {
 
     static void refine(Recordings store, Recordings.Refinement entry, WhisperModel model,
                        java.util.function.BooleanSupplier cancelled) throws Exception {
-        RefinementEngine.run(entry.totalBytes, entry.offsetBytes,
-                consumer -> store.forEachPcm(entry.id, consumer::accept), model::transcribe,
-                new RefinementEngine.Sink() {
-                    public void commit(long before, long after, String text) throws Exception {
-                        store.commitRefinementBatch(entry.id, before, after, text);
+        RefinementEngine.runTimed(entry.totalBytes, entry.offsetBytes,
+                consumer -> store.forEachPcm(entry.id, consumer::accept), model::transcribeTimed,
+                new RefinementEngine.TimedSink() {
+                    public void commit(long before, long after, TimedTranscript text) throws Exception {
+                        store.commitTimedRefinementBatch(entry.id, before, after, text);
                         revision++;
                     }
                     public void complete() throws Exception { store.completeRefinement(entry.id); }

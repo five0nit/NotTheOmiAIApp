@@ -4,27 +4,27 @@ Independent **offline Omi companion for Android 8+**. Public Android application
 
 **[Explore the app and full feature guide →](https://five0nit.github.io/NotTheOmiAIApp/)**
 
-**Android only for now — no iOS version.** Latest signed download: **0.4.13 / build 20**, an Android preview for Android 8+ (API 26+) `arm64-v8a` phones. This is a prerelease, not a stable release.
+**Android only for now — no iOS version.** Latest signed download: **0.4.29 / build 36**, an Android preview for Android 8+ (API 26+) `arm64-v8a` phones. This is a prerelease, not a stable release.
 
-**[Download v0.4.13 APK ↓](https://github.com/five0nit/NotTheOmiAIApp/releases/download/v0.4.13/NotTheOmiAIApp-0.4.13-arm64-v8a.apk)** · [Release notes, checksums and licences](https://github.com/five0nit/NotTheOmiAIApp/releases/tag/v0.4.13)
+**[Download v0.4.29 APK ↓](https://github.com/five0nit/NotTheOmiAIApp/releases/download/v0.4.29/NotTheOmiAIApp-0.4.29-arm64-v8a.apk)** · [Release notes, checksums and licences](https://github.com/five0nit/NotTheOmiAIApp/releases/tag/v0.4.29)
 
-The feature guide covers the downloadable **0.4.13** APK, including the profiles, smart actions, flashlight, four/five-press controls and notification app/pattern choices introduced in 0.4.12 source. Version 0.4.13 adds a notification filter choice and allows screenshots throughout the app.
+This preview adds recovery and Omi storage controls, offline speaker labeling, transcript email handoff, and synthetic text-to-speech. Third-party soundboard recordings and their playback action are not included.
 
-**Source version: 0.4.13 / versionCode 20.** Application license: [MIT](LICENSE); third-party components retain their [own notices](THIRD_PARTY_NOTICES.md).
+**Source version: 0.4.29 / versionCode 36.** Application license: [MIT](LICENSE); third-party components retain their [own notices](THIRD_PARTY_NOTICES.md).
 
 ## Source and APK downloads
 
-- This branch contains the **0.4.13 source**, including the earlier capture/storage features and all controls described below.
-- [Latest v0.4.13 preview APK](https://github.com/five0nit/NotTheOmiAIApp/releases/tag/v0.4.13) is available for `arm64-v8a`, with matching checksums, manifest and licences attached to that release. It retains the 15 GB PCM quota, RF64 export and queue-capacity recovery alongside the expanded controls, notification filters and screenshot support.
+- This branch contains the **0.4.29 source**, including the earlier capture/storage features and all controls described below.
+- [Latest v0.4.29 preview APK](https://github.com/five0nit/NotTheOmiAIApp/releases/tag/v0.4.29) is available for `arm64-v8a`, `x86_64`, and both ABIs in the universal APK, with matching checksums, manifest and licences attached to that release. It retains the 15 GB PCM quota, RF64 export and queue-capacity recovery alongside the expanded controls, notification filters and screenshot support.
 - [Older v0.4.11 preview](https://github.com/five0nit/NotTheOmiAIApp/releases/tag/v0.4.11) remains available as a historical release. The 0.4.12 checkpoint was published as source, without a public APK release.
 - [Older v0.4.7 preview](https://github.com/five0nit/NotTheOmiAIApp/releases/tag/v0.4.7) remains available as a historical release.
-- The [v0.3.1 download](https://github.com/five0nit/NotTheOmiAIApp/releases/tag/v0.3.1), root `SHA256SUMS.txt`, `release-manifest.json` and `RELEASE-NOTES-0.3.1.md` describe **older 0.3.1 binaries**, not the 0.4.13 release.
-- A source ZIP from the current branch contains the 0.4.13 application checkpoint, not an installable APK. Automatic source archives attached to older release tags remain historical snapshots; publishing this branch does not change those tags or release assets.
+- Root `SHA256SUMS.txt` and `release-manifest.json` describe the v0.4.29 APKs. The [v0.3.1 download](https://github.com/five0nit/NotTheOmiAIApp/releases/tag/v0.3.1) and `RELEASE-NOTES-0.3.1.md` are historical.
+- A source ZIP from the current branch contains the 0.4.29 application checkpoint, not an installable APK. Automatic source archives attached to older release tags remain historical snapshots; publishing this branch does not change those tags or release assets.
 - Package: `app.nottheomi.ai`. Install updates over the existing app only with the same signer; **do not uninstall or clear data** to preserve the local encryption key and recordings. Your own signing key cannot update an existing differently signed installation.
 
-## Public source checkpoint (0.4.13)
+## Public source checkpoint (0.4.29)
 
-The implementation notes and build instructions below describe **0.4.13 source**. The [feature guide](https://five0nit.github.io/NotTheOmiAIApp/) covers the same feature set as the [v0.4.13 APK](https://github.com/five0nit/NotTheOmiAIApp/releases/tag/v0.4.13).
+The implementation notes and build instructions below describe **0.4.29 source**. The [feature guide](https://five0nit.github.io/NotTheOmiAIApp/) covers the same feature set as the [v0.4.29 APK](https://github.com/five0nit/NotTheOmiAIApp/releases/tag/v0.4.29).
 
 ## What it does
 
@@ -46,7 +46,7 @@ The implementation notes and build instructions below describe **0.4.13 source**
 
 App launch/reboot never auto-records. Cancellation before the first audio and fatal failures terminate rather than reopening standby. Brightness zero requests minimum, not guaranteed darkness. Optional controls stay unavailable when characteristic/readback validation fails.
 
-## Button functions — included in 0.4.13
+## Button functions — included in 0.4.29
 
 In **Omi device & controls**, manually choose **Everyday**, **Meeting** or **Music**. Each profile retains independent actions and shortcut targets. Everyday preserves existing mappings; Music starts with play/pause and next track. Switching profiles cancels pending gestures; notification preferences remain shared. Profiles do not switch automatically.
 
@@ -78,7 +78,7 @@ Music functions dispatch Android media keys to the active media session. Shortcu
 
 **Real four/five-press cadence, motor patterns and locked-screen torch physical acceptance remain pending.** Media-app compatibility, shortcut delivery and sustained wearable reliability also need hardware acceptance; synthetic tests do not certify these behaviours.
 
-## Notification vibrations — included in 0.4.13
+## Notification vibrations — included in 0.4.29
 
 Notification vibrations remain **off by default** and opt-in, requiring Android notification access and an existing recording or button-only Omi connection. Upgrading preserves the previous opt-in state, selected packages and pattern overrides; All apps and Double pulse remain the defaults for those separate settings.
 
@@ -108,25 +108,25 @@ The **15 GB aggregate retained PCM quota** (15,000,000,000 bytes) includes exist
 
 ## Build from source
 
-Prerequisites: Java 17, Python 3, Android SDK/platform 34, Android build-tools 34.0.0, Android NDK **27.2.12479018**, and CMake. Native build scripts target Linux/WSL. Set `ANDROID_SDK_ROOT` to your SDK location and configure `sdk.dir` in your local, untracked `local.properties` if needed.
+Prerequisites: Java 17, Python 3, Android SDK/platform 36, Android build-tools 35.0.0, Android NDK **27.2.12479018**, and CMake. Native build scripts target Linux/WSL. Set `ANDROID_SDK_ROOT` to your SDK location and configure `sdk.dir` in your local, untracked `local.properties` if needed.
 
 ```sh
 python3 scripts/prepare_model.py
+python3 scripts/prepare_diarization.py --fixtures
+python3 scripts/prepare_voice_models.py
 python3 scripts/build_whisper.py --ndk "$ANDROID_SDK_ROOT/ndk/27.2.12479018"
 ./gradlew --no-daemon assembleDebug assembleRelease assembleDebugAndroidTest lintDebug --console=plain
 ```
 
-Preparation downloads and verifies pinned public models/source. Native compilation itself does not download. Provenance is pinned in [DEPENDENCIES.json](DEPENDENCIES.json). Supported ABIs: `arm64-v8a`, `x86_64`; no 32-bit ARM. Model weights, generated native libraries, APKs, signing keys and machine configuration are excluded from Git.
+Preparation downloads and verifies pinned public models/source. The optional `--fixtures` downloads pinned test inputs for instrumentation; omit it for an APK-only build. Native compilation itself does not download. Provenance is pinned in [DEPENDENCIES.json](DEPENDENCIES.json). Supported ABIs: `arm64-v8a`, `x86_64`; no 32-bit ARM. Model weights, generated native libraries, APKs, signing keys and machine configuration are excluded from Git. The [diarization lock](verification/diarization-native/dependencies.lock.json) and [voice lock](verification/voices/model-lock.json) describe runtime and model inputs. Optional call vibrations use Android phone-state permission. Email handoff opens a separate email app after your action; it does not send mail itself.
 
 Use `python3 scripts/sign_release.py --help` for signing with **your own external key directory**. Original release signing keys are not published. `tests/hybrid/verify_apk.py` checks models/native payloads, both speech engines, signature and lack of Internet permission.
 
 ## Verification
 
-See the [0.4.13 public-source verification scope](verification/PUBLIC-SOURCE-0.4.13.md) for publication checks, retained candidate evidence and remaining physical gates.
+See the [0.4.29 public-source verification scope](verification/PUBLIC-SOURCE-0.4.29.md) for publication checks, retained candidate evidence and remaining physical gates.
 
-Retained 0.4.13 evidence includes **112 targeted signed-emulator tests** and a separate **11-test** ad-hoc rerun. The rerun is non-additive; this is not a full-suite result or hardware acceptance, and Android tests were **not freshly rerun** for publication. A **0.4.12 → 0.4.13** USB update was verified against the exact APK bytes, installed identity and permissions. **No recording was started** during that installation check. Real four/five cadence, motor patterns, WhatsApp delivery and locked-screen torch checks remain pending.
-
-**Historical 0.4.12** evidence includes **125 Android instrumentation tests**, **54 gesture scenarios**, and **641 haptic/BLE scenarios**. These checks overlap; do not add the counts together or treat them as current 0.4.13 results. The [0.4.12 verification scope](verification/PUBLIC-SOURCE-0.4.12.md), [0.4.7 verification scope](verification/PUBLIC-SOURCE-0.4.7.md) and earlier documents remain historical records.
+Release checks cover APK integrity, signing, emulator tests and host checks. This is not a full-suite result or physical wearable acceptance. Real BLE range, haptics, screen-off behaviour and all-day endurance remain pending. Earlier [0.4.13 evidence](verification/PUBLIC-SOURCE-0.4.13.md) remains historical.
 
 The documentation regression is independent of Android builds and model preparation:
 

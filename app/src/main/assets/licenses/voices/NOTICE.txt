@@ -1,0 +1,32 @@
+PocketTTS model attribution and provenance
+
+Model: Pocket TTS by Kyutai, https://huggingface.co/kyutai/pocket-tts
+ONNX export: KevinAHM, https://github.com/KevinAHM/pocket-tts-onnx-export
+Distribution/INT8 conversion: k2-fsa/sherpa-onnx, tts-models release,
+sherpa-onnx-pocket-tts-int8-2026-01-26.tar.bz2 (asset 353678269).
+Changes represented by these assets: ONNX export and INT8 quantization upstream;
+this application bundles the seven model/tokenizer files without modification.
+
+The bundled model archive LICENSE is Creative Commons Attribution 4.0
+International (CC-BY-4.0), https://creativecommons.org/licenses/by/4.0/ .
+Its exact text is in pocket-tts-model-CC-BY-4.0.txt. Both the pinned Kyutai
+and KevinAHM Hugging Face model cards declare license: cc-by-4.0.
+The MIT permission text in kyutai-pocket-tts-code-MIT.txt is the Kyutai
+software repository license, NOT a replacement model-weight license.
+
+Upstream inconsistency retained for transparency: the archive README says
+"It is for non-commercial." Its linked LICENSE and the shipped LICENSE are
+CC-BY-4.0, whose text does not contain a NonCommercial restriction. We retain
+the unmodified README and model cards; we do not relabel the model MIT.
+No endorsement by Kyutai, KevinAHM or k2-fsa is claimed.
+
+The archive's test_wavs are not extracted or bundled by this preparer.
+Reference voice recordings have separate provenance/licensing and are outside
+this model preparer's scope. Runtime dependency notices remain separately
+bundled under licenses/diarization; this script does not modify them.
+
+Pinned source revisions:
+Kyutai model card: db04f0e653473e5c7333c69686ac92b7460b0c1d
+KevinAHM model card: 58a6d00cf13d239b6748cb0769f35c580a8f606c
+Kyutai code license: f5fa328a582e45a9f0e995a0461be78b6b43a388
+Exact hashes, lengths, source URLs and archive members: verification/voices/model-lock.json.

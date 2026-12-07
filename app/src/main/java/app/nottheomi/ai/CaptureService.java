@@ -91,6 +91,11 @@ public final class CaptureService extends Service {
             // Includes model preparation and the entire final teardown. A repeated tap
             // cannot allocate another microphone, key, session, or native model.
             if (active) return START_NOT_STICKY;
+            if (OmiStorageSession.busy()) {
+                state = "Stopped — Finish or cancel the stored-audio import before recording";
+                stopSelf(startId);
+                return START_NOT_STICKY;
+            }
             if (OmiCaptureService.active) {
                 state = "Stopped — Stop the Omi recording first";
                 stopSelf(startId);

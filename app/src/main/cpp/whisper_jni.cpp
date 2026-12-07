@@ -71,7 +71,81 @@ jlong open_file(JNIEnv *env, jstring name) {
     return handle;
 }
 
-jstring transcribe(JNIEnv *env, jlong handle, jshortArray samples, jint threads) {
+// Build Java values directly: no JSON codec/dependency and no modified-UTF-8 loss.
+// JNI local references for each fragment are deleted before the next iteration.
+jobject timed_transcript(JNIEnv *env, Engine *state, int samples) {
+    const int segments = state ? whisper_full_n_segments(state->ctx) : 0;
+    constexpr int max_segments = 4096; // TimedTranscript.MAX_SEGMENTS
+    if (segments < 0 || segments > max_segments) {
+        fail(env, "Whisper segment count exceeds output limit"); return nullptr;
+    }
+    jclass list_class = env->FindClass("java/util/ArrayList");
+    if (!list_class) return nullptr;
+    jmethodID list_ctor = env->GetMethodID(list_class, "<init>", "(I)V");
+    if (!list_ctor) return nullptr;
+    jmethodID add = env->GetMethodID(list_class, "add", "(Ljava/lang/Object;)Z");
+    if (!add) return nullptr;
+    jclass segment_class = env->FindClass("app/nottheomi/ai/TimedTranscript$Segment");
+    if (!segment_class) return nullptr;
+    jmethodID segment_ctor = env->GetMethodID(segment_class, "<init>", "(JJLjava/lang/String;)V");
+    if (!segment_ctor) return nullptr;
+    jclass transcript_class = env->FindClass("app/nottheomi/ai/TimedTranscript");
+    if (!transcript_class) return nullptr;
+    jmethodID transcript_ctor = env->GetMethodID(transcript_class, "<init>", "(Ljava/util/List;)V");
+    if (!transcript_ctor) return nullptr;
+    jobject list = env->NewObject(list_class, list_ctor, segments);
+    if (!list || env->ExceptionCheck()) return nullptr;
+    const int64_t duration_ms = (samples + 15LL) / 16;
+    int64_t previous_start = -1;
+    size_t text_bytes = 0;
+    for (int i = 0; i < segments; ++i) {
+        if (cancelled(state)) break;
+        if (!(whisper_full_get_segment_no_speech_prob(state->ctx, i) < 0.6f)) continue;
+        const int64_t start = whisper_full_get_segment_t0(state->ctx, i);
+        const int64_t end = whisper_full_get_segment_t1(state->ctx, i);
+        // Whisper units are 10ms. Validate before multiplying, never manufacture
+        // evenly distributed times or accept a malformed/inverted native result.
+        if (start < 0 || start < previous_start || end < start || end > 3000) {
+            fail(env, "Invalid Whisper segment timing"); return nullptr;
+        }
+        previous_start = start;
+        if (start * 10 >= duration_ms) continue; // Exclude sub-second padding.
+        const char *part = whisper_full_get_segment_text(state->ctx, i);
+        if (!part) { fail(env, "Invalid Whisper text result"); return nullptr; }
+        const size_t remaining = nottheomi::kMaxTextBytes - text_bytes;
+        size_t length = 0;
+        while (length <= remaining && part[length] != '\0') ++length;
+        if (length > remaining) { fail(env, "Whisper text exceeds output limit"); return nullptr; }
+        text_bytes += length;
+        if (length == 0) continue;
+        Wiped<std::vector<uint16_t>> utf16;
+        utf16.value = nottheomi::text_utf16(std::string_view(part, length));
+        jstring text = env->NewString(reinterpret_cast<const jchar *>(utf16.value.data()),
+                                     static_cast<jsize>(utf16.value.size()));
+        if (!text || env->ExceptionCheck()) return nullptr;
+        jobject segment = env->NewObject(segment_class, segment_ctor,
+                static_cast<jlong>(start * 10), static_cast<jlong>(std::min(end * 10, duration_ms)), text);
+        env->DeleteLocalRef(text);
+        if (!segment || env->ExceptionCheck()) return nullptr;
+        env->CallBooleanMethod(list, add, segment);
+        env->DeleteLocalRef(segment);
+        if (env->ExceptionCheck()) return nullptr;
+    }
+    if (state && cancelled(state)) {
+        env->DeleteLocalRef(list);
+        env->DeleteLocalRef(list_class);
+        env->DeleteLocalRef(segment_class);
+        env->DeleteLocalRef(transcript_class);
+        return timed_transcript(env, nullptr, 0); // Never expose a cancelled partial.
+    }
+    return env->NewObject(transcript_class, transcript_ctor, list);
+}
+
+jobject empty_result(JNIEnv *env, bool timed) {
+    return timed ? timed_transcript(env, nullptr, 0) : empty(env);
+}
+
+jobject transcribe(JNIEnv *env, jlong handle, jshortArray samples, jint threads, bool timed) {
     auto state = lookup(handle);
     if (!state || !samples) { fail(env, "Invalid Whisper input boundary"); return nullptr; }
     const jsize count = env->GetArrayLength(samples);
@@ -80,7 +154,7 @@ jstring transcribe(JNIEnv *env, jlong handle, jshortArray samples, jint threads)
         fail(env, "Whisper input exceeds 30 seconds"); return nullptr;
     }
     std::lock_guard<std::mutex> lock(state->inference);
-    if (cancelled(state.get()) || count == 0) return empty(env);
+    if (cancelled(state.get()) || count == 0) return empty_result(env, timed);
     // Never pin a Java array across inference. Caller retains and wipes its own
     // short[]; all native raw PCM copies are overwritten on every exit path.
     Wiped<std::vector<jshort>> pcm;
@@ -98,7 +172,7 @@ jstring transcribe(JNIEnv *env, jlong handle, jshortArray samples, jint threads)
     nottheomi::wipe(pcm.value);
     // 100ms minimum and RMS floor suppress digital silence/near-zero noise.
     // Not a claim that silence filtering eliminates all model hallucinations.
-    if (count < 1600 || energy / count < 0.00000064 || cancelled(state.get())) return empty(env);
+    if (count < 1600 || energy / count < 0.00000064 || cancelled(state.get())) return empty_result(env, timed);
     auto p = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
     p.n_threads = std::clamp<int>(threads, 1, 4);
     p.language = "en";
@@ -106,7 +180,13 @@ jstring transcribe(JNIEnv *env, jlong handle, jshortArray samples, jint threads)
     p.translate = false;
     p.no_context = true;
     p.n_max_text_ctx = 0;
-    p.no_timestamps = true;
+    p.no_timestamps = !timed;
+    // Upstream computes token alignment and wraps at word boundaries. A word
+    // may contain several tokens; keep those together instead of guessing spans
+    // in Java or splitting arbitrary UTF-8 bytes. Ordinary decoding is unchanged.
+    p.token_timestamps = timed;
+    p.max_len = timed ? 1 : 0;
+    p.split_on_word = timed;
     p.single_segment = false;
     p.print_realtime = p.print_progress = p.print_timestamps = p.print_special = false;
     p.debug_mode = false;
@@ -127,8 +207,9 @@ jstring transcribe(JNIEnv *env, jlong handle, jshortArray samples, jint threads)
     const int result = whisper_full(state->ctx, p, audio.value.data(),
                                    static_cast<int>(audio.value.size()));
     nottheomi::wipe(audio.value);
-    if (cancelled(state.get())) return empty(env); // Never publish a cancelled partial.
+    if (cancelled(state.get())) return empty_result(env, timed); // Never publish a cancelled partial.
     if (result != 0) { fail(env, "Whisper inference failed"); return nullptr; }
+    if (timed) return timed_transcript(env, state.get(), count);
     Wiped<std::string> text;
     const int segments = whisper_full_n_segments(state->ctx);
     for (int i = 0; i < segments; ++i) {
@@ -142,7 +223,7 @@ jstring transcribe(JNIEnv *env, jlong handle, jshortArray samples, jint threads)
         if (length > remaining) { fail(env, "Whisper text exceeds output limit"); return nullptr; }
         text.value.append(part, length);
     }
-    if (cancelled(state.get())) return empty(env);
+    if (cancelled(state.get())) return empty_result(env, timed);
     Wiped<std::vector<uint16_t>> utf16;
     utf16.value = nottheomi::text_utf16(text.value);
     return env->NewString(reinterpret_cast<const jchar *>(utf16.value.data()),
@@ -162,7 +243,15 @@ Java_app_nottheomi_ai_WhisperNative_openFile(JNIEnv *env, jclass, jstring name) 
 extern "C" JNIEXPORT jstring JNICALL
 Java_app_nottheomi_ai_WhisperNative_transcribe(JNIEnv *env, jclass, jlong handle,
                                             jshortArray samples, jint threads) {
-    try { return transcribe(env, handle, samples, threads); }
+    try { return static_cast<jstring>(transcribe(env, handle, samples, threads, false)); }
+    catch (const std::bad_alloc &) { fail(env, "Whisper memory allocation failed"); }
+    catch (...) { fail(env, "Whisper inference failed"); }
+    return nullptr;
+}
+extern "C" JNIEXPORT jobject JNICALL
+Java_app_nottheomi_ai_WhisperNative_transcribeTimed(JNIEnv *env, jclass, jlong handle,
+                                                 jshortArray samples, jint threads) {
+    try { return transcribe(env, handle, samples, threads, true); }
     catch (const std::bad_alloc &) { fail(env, "Whisper memory allocation failed"); }
     catch (...) { fail(env, "Whisper inference failed"); }
     return nullptr;

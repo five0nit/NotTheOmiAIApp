@@ -1,0 +1,44 @@
+Diarization third-party notices
+==============================
+This app bundles sherpa-onnx v2.0.1 (source commit
+af2d8d81dbfa61c4cea4c568da78f3982edca005), its official Android AAR,
+Kotlin stdlib 2.2.0, pyannote segmentation-3.0 int8 ONNX, and CAM++ ONNX.
+These are public offline dependencies; there is no inference service or runtime download.
+
+Runtime source: https://github.com/k2-fsa/sherpa-onnx/tree/af2d8d81dbfa61c4cea4c568da78f3982edca005
+Sherpa is Apache-2.0. Kotlin is Apache-2.0 (see its NOTICE).
+ONNX Runtime 1.28.2 is MIT; its bundled ThirdPartyNotices.txt is retained.
+
+Segmentation model: pyannote/segmentation-3.0, MIT, copyright Herve Bredin.
+ONNX int8 conversion distributed by sherpa-onnx maintainer csukuangfj:
+https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/tree/9403a6902bb58e3d5ae8c7e77c3422de279db2e0
+The int8 file is byte-identical to model.int8.onnx in the official sherpa release
+sherpa-onnx-pyannote-segmentation-3-0.tar.bz2; no equivalence to the different
+original PyTorch serialization is claimed. See pyannote3-LICENSE.txt.
+
+CAM++: iic/speech_campplus_sv_zh_en_16k-common_advanced v1.0.0,
+Alibaba 3D-Speaker / ModelScope, Apache-2.0. The model card and Apache license
+are retained. ONNX file acquired from the official sherpa-onnx
+speaker-recongition-models release (upstream spelling retained).
+https://modelscope.cn/models/iic/speech_campplus_sv_zh_en_16k-common_advanced
+https://github.com/modelscope/3D-Speaker
+
+Native transitive notices retained:
+- kaldi-native-fbank 1.22.4: Apache-2.0
+- kissfft febd4caeed32e33ad8b2e0bb5ea77542c40f18ec: BSD-3-Clause
+- kaldi-decoder 0.3.0: Apache-2.0
+- kaldifst 1.8.0: Apache-2.0 and retained notices
+- OpenFst v1.8.5-2026-04-10: Apache-2.0 (full text in sherpa-onnx-LICENSE.txt)
+- simple-sentencepiece 0.7: Apache-2.0
+- utf8proc 2.12.0: MIT plus Unicode data terms in its license
+- nlohmann/json 3.12.0: MIT
+- hclust-cpp 2026-02-25: BSD-3-Clause
+- Eigen 3.4.0: MPL-2.0, with its license-selection README retained.
+  Unmodified upstream source: https://gitlab.com/libeigen/eigen/-/tree/3.4.0
+  Source archive: https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen-3.4.0.tar.gz
+  Archive SHA256: 8586084f71f9bde545ee7fa6d00288b264a2b7ac3607b974e54d13e7162c1c72
+
+The build evidence dependencies.lock.json pins URL, byte length and SHA-256
+for each bundled artifact and license. APK verification rechecks model and
+license bytes. Upstream source snapshots record dependency version selection.
+Public AMI test audio is NOT bundled in the application.

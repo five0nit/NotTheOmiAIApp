@@ -92,6 +92,60 @@ stock eight-byte button notifications through the real `OmiBle` parser:
 Resource and worker cleanup checks run after explicit terminal Disconnect in
 all scenarios. Refinement priority is checked against actual recording episodes.
 
+## Opted-in controls restoration
+
+```bash
+python3 tests/omi-composition/run_host_checks.py --restoration-only
+python3 tests/omi-composition/run_host_checks.py --scenario restore_disconnect_stale --mutate-restoration ignore-epoch
+python3 tests/omi-composition/run_host_checks.py --scenario restore_capture_death --mutate-restoration restore-capture
+python3 tests/omi-composition/run_host_checks.py --scenario restore_commit_failure --mutate-restoration trust-failed-commit
+```
+
+The mutation commands are expected to fail a regression assertion and only alter
+disposable source copies. The normal runner compiles production persistence,
+service and BLE together. The disk-backed SharedPreferences boundary deliberately
+updates memory **before** a failing commit, as Android can do. Restart cases seed
+durable fixture state in one JVM, exit without service cleanup, then run restoration
+in a new JVM. This is process-state isolation, not Android process-kill evidence.
+
+Coverage includes default-off/null delivery, consent without Connect, armed null
+and explicit restore, capture death without automatic capture, failed disarm across
+JVMs, onDestroy versus Disconnect, address mismatch, missing epoch, Disconnect and
+toggle ABA, duplicate delivery, active capture/switching preservation, commit and
+service-start failure, and a new service overlapping the destroyed owner's gated
+worker exit. Overlap stops the unpromoted replacement immediately and sends at
+most one revalidated controls token after the old owner exits; revocation or
+denied delivery cancels it without a timer/retry loop.
+
+Integration contract:
+
+- `OmiControlsPersistence.isEnabled(Context)` defaults false.
+- `setEnabled(Context, boolean) -> boolean` synchronously commits consent and
+  invalidates prior tokens. False is **not** a saved preference. This never starts
+  anything, and enabling while disconnected does not arm a session.
+- After successful settings save, call
+  `OmiCaptureService.synchronizeControlsRestoration(Context) -> boolean`. Only an
+  existing matching standby owner is armed; its validated controls token is
+  redelivered through Android to update the service restart policy. No live
+  standby is a successful no-op. False reports arming or delivery failure.
+- `shouldRestore(Context)` and `restoreIntent(Context) -> Intent|null` are
+  non-starting. Presence callbacks may start the returned intent only when
+  non-null. It carries the exact selected address and session epoch; service
+  admission validates both again. Never substitute `ACTION_START`.
+- `disarm(Context) -> boolean` invalidates sessions. Use
+  `OmiCaptureService.requestDisconnect(Context)` even when no service owner is
+  alive. Disarm **before** changing/forgetting selection, including A → B → A;
+  direct preference mutation cannot detect an unobserved intermediate value.
+- `connectionHealthSnapshot() -> String` exposes payload-free readiness/transport
+  counters, not audio, text or a selected-device address.
+
+Failed commits inhibit restoration in-process and retain a synced no-backup
+inhibitor across process restart. If the inhibitor cannot be written, persistence
+also attempts consent revocation and returns false. Simultaneous failure of both
+storage paths or physical power-loss durability is not established by these tests.
+There is no companion dependency in either production class, no app-open start,
+and no host-test claim about Android foreground-service scheduling or RF behavior.
+
 ## Scheduler and boundary fidelity
 
 The composition Handler/Looper uses a **real joinable JVM BLE thread** and an

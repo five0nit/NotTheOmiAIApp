@@ -24,9 +24,9 @@ public final class ControlsBleTest {
     }
     static void readyControls(Fixture f) {
         connectControls(f); discoverControls(f);
-        check(f.remote.pending == f.buttonCcc, "button CCC is the required controls operation");
+        check(f.remote.pending == f.buttonCcc, "mandatory button CCC precedes optional BAS");
         f.ack(f.buttonCcc, 0);
-        check(f.sink.status().contains("controls only") && f.sink.status().contains("button controls ready"), "truthful controls readiness");
+        check(f.sink.status().contains("standby (not recording)") && f.sink.status().contains("button controls ready"), "truthful controls readiness");
     }
     static void noAudio(Fixture f, BluetoothGatt remote) {
         check(remote.reads.stream().noneMatch(c -> CODEC.equals(c.getUuid())), "controls NEVER read codec");
@@ -71,13 +71,13 @@ public final class ControlsBleTest {
             Handler.advance(180000);
             check(!f.remote.closed && f.context.adapter.connections == 1 && f.sink.gaps == gaps, "silent idle controls remain connected past audio deadlines");
             noAudio(f, f.remote);
-            check(f.remote.reads.isEmpty() && f.remote.commands.isEmpty(), "minimal controls mode never starts optional reads/writes");
+            check(f.remote.reads.isEmpty() && f.remote.commands.isEmpty(), "minimal controls fixture without BAS never starts optional reads/writes");
             f.ble.stop(); Handler.drain();
         }
     }
     static void requiredButtonFailures() {
         for (String mode : List.of("no-service", "no-characteristic", "no-notify", "no-ccc", "notify-false", "notify-throws", "write-false", "write-throws", "ack-fails", "timeout")) {
-            scenario("required controls button failure has no audio fallback: " + mode);
+            scenario("unsupported stays linked; transient controls failure retries without audio fallback: " + mode);
             Fixture f = new Fixture();
             switch (mode) {
                 case "no-service": f.remote.services.remove(BUTTON_SERVICE); break;
@@ -96,11 +96,22 @@ public final class ControlsBleTest {
                 Handler.advance(1);
             }
             BluetoothGatt old = f.remote;
-            check(old.closed && old.disconnected, "required controls failure closes GATT before retry");
-            check(f.sink.status().contains("button controls unavailable") && f.sink.status().contains("retry"), "missing controls visibly retry without pretending capture");
+            boolean unsupported = mode.startsWith("no-");
+            if (unsupported) {
+                check(!old.closed && !old.disconnected && f.ble.controlsConnected(), "unsupported buttons retain discovered standby link");
+                check(f.sink.status().contains("button controls unavailable") && !f.sink.status().contains("retry"), "unsupported buttons reported without forcing reconnect");
+                check(!(Boolean)field(f.ble, "ledQuarantined"), "known unsupported buttons do not poison optional lane");
+            } else {
+                check(old.closed && old.disconnected && !f.ble.controlsConnected(), "transient mandatory CCC failure closes the GATT");
+                check(f.sink.status().contains("reconnecting") && f.sink.status().contains("retry in 1 seconds"), "transient failure uses one bounded direct retry owner");
+            }
             f.ack(f.buttonCcc, 0); f.notify(f.button, event(1, 8));
             check(f.sink.buttons.isEmpty(), "late ack/event never revives failed controls");
             noAudio(f, old);
+            if (unsupported) {
+                Handler.advance(180000); check(f.context.adapter.connections == 1, "missing button support causes no retry loop");
+                old.callback.onConnectionStateChange(old, 133, BluetoothProfile.STATE_DISCONNECTED); Handler.drain();
+            }
             f.nextRemote(); Handler.advance(1000); discoverControls(f); f.ack(f.buttonCcc, 0);
             f.notify(f.button, event(2, 8));
             check(f.sink.buttons.equals(List.of(2)) && f.context.adapter.connections == 2, "natural retry preserves controls mode");
@@ -266,7 +277,7 @@ public final class ControlsBleTest {
             check(f.remote.closed && f.sink.status().contains("timed out; retry in 1 seconds"), "bounded controls operation recovers visibly");
             noAudio(f, f.remote); f.ble.stop(); Handler.drain();
         }
-        scenario("controls recovery backoff resets only on fresh valid button, not CCC ack");
+        scenario("rapid controls flapping retains backoff; CCC ack alone cannot reset it");
         Fixture f = new Fixture(); readyControls(f);
         long[] waits = {1000, 2000, 4000};
         for (long wait : waits) {
@@ -304,6 +315,81 @@ public final class ControlsBleTest {
         check(delivered.equals(List.of(2)), "legacy listener callback remains source and behavior compatible");
         ble.stop(); Handler.drain();
     }
+    static void lose(Fixture f, long delay, String why) {
+        f.remote.callback.onConnectionStateChange(f.remote, 133, BluetoothProfile.STATE_DISCONNECTED);
+        Handler.drain();
+        check(f.sink.status().contains("retry in " + delay / 1000 + " seconds"), why);
+    }
+    static void reconnect(Fixture f, long delay) {
+        f.nextRemote(); Handler.advance(delay); discoverControls(f); f.ack(f.buttonCcc, 0);
+    }
+    static void stableControlsRecovery() {
+        for (boolean sleeping : new boolean[]{false, true}) {
+            scenario("quiet subscribed controls retire old failure debt; sleep=" + sleeping);
+            Fixture f = new Fixture(); readyControls(f);
+            for (int i = 0; i < 12; i++) {
+                if (sleeping) Handler.sleep(600000); else Handler.advance(600000);
+                lose(f, 1000, "stable quiet controls must restart at one second, not accumulate to 30 seconds");
+                reconnect(f, 1000);
+            }
+            check(f.sink.buttons.isEmpty(), "quiet recovery does not require or synthesize a button press");
+            noAudio(f, f.remote); f.ble.stop(); Handler.drain();
+        }
+        for (long interval : new long[]{59999, 60000}) {
+            scenario("stable subscribed threshold boundary " + interval);
+            Fixture f = new Fixture(); readyControls(f); lose(f, 1000, "first loss"); reconnect(f, 1000);
+            Handler.advance(interval);
+            lose(f, interval < 60000 ? 2000 : 1000, "only a full stable minute retires debt");
+            f.ble.stop(); Handler.drain();
+        }
+        scenario("rapid repeated flapping still reaches sustained-absence backoff");
+        Fixture f = new Fixture(); readyControls(f);
+        for (long delay : new long[]{1000, 2000, 4000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 30000, 30000}) {
+            lose(f, delay, "rapid flap preserves bounded retry policy"); reconnect(f, delay);
+        }
+        f.ble.stop(); Handler.drain();
+
+        scenario("native loss time, not delayed worker or repeated callback, ends stable credit");
+        f = new Fixture(); readyControls(f); lose(f, 1000, "first loss"); reconnect(f, 1000);
+        Handler.advance(59999);
+        f.remote.callback.onConnectionStateChange(f.remote, 133, BluetoothProfile.STATE_DISCONNECTED);
+        Handler.elapseWithoutDispatch(600000);
+        f.remote.callback.onConnectionStateChange(f.remote, 133, BluetoothProfile.STATE_DISCONNECTED);
+        Handler.drain();
+        check(f.sink.status().contains("retry in 2 seconds"), "queued delay or duplicate loss must not earn healthy credit");
+        f.ble.stop(); Handler.drain();
+
+        scenario("stale old-GATT loss cannot truncate replacement stable interval");
+        f = new Fixture(); readyControls(f); BluetoothGatt old = f.remote;
+        lose(f, 1000, "first loss"); reconnect(f, 1000); Handler.advance(1000);
+        old.callback.onConnectionStateChange(old, 133, BluetoothProfile.STATE_DISCONNECTED); Handler.drain();
+        Handler.advance(59000); lose(f, 1000, "only replacement native loss ends its healthy interval");
+        f.ble.stop(); Handler.drain();
+
+        scenario("unsubscribed standby age never counts as healthy button service");
+        f = new Fixture(); readyControls(f); lose(f, 1000, "first loss");
+        f.nextRemote(); f.button.descriptors.clear(); Handler.advance(1000); discoverControls(f);
+        Handler.advance(600000); lose(f, 2000, "unavailable buttons do not retire retry debt");
+        f.ble.stop(); Handler.drain();
+
+        scenario("CCC queued before loss cannot start stable credit on an invalid generation");
+        f = new Fixture(); readyControls(f); lose(f, 1000, "first loss");
+        f.nextRemote(); Handler.advance(1000); discoverControls(f);
+        f.remote.pending = null;
+        f.remote.callback.onDescriptorWrite(f.remote, f.buttonCcc, 0);
+        f.remote.callback.onConnectionStateChange(f.remote, 133, BluetoothProfile.STATE_DISCONNECTED);
+        Handler.elapseWithoutDispatch(600000); Handler.drain();
+        check(f.sink.status().contains("retry in 2 seconds"), "late queued CCC cannot credit a lost link");
+        f.ble.stop(); Handler.drain();
+
+        scenario("Stop cancels stable-session retry; reselection starts fresh");
+        f = new Fixture(); readyControls(f); Handler.advance(60000); lose(f, 1000, "stable loss");
+        int connections = f.context.adapter.connections;
+        f.ble.stop(); Handler.drain(); Handler.advance(120000);
+        check(f.context.adapter.connections == connections, "stable policy cannot resurrect Stop");
+        f.nextRemote(); readyControls(f); lose(f, 1000, "reselection clears previous failure debt");
+        f.ble.stop(); Handler.drain();
+    }
     public static void main(String[] args) throws Exception {
         OpusEncoder encoder = new OpusEncoder(16000, 1, OpusApplication.OPUS_APPLICATION_VOIP);
         short[] samples = new short[320];
@@ -311,7 +397,7 @@ public final class ControlsBleTest {
         byte[] encoded = new byte[1275]; int length = encoder.encode(samples, 0, samples.length, encoded, 0, encoded.length);
         check(length > 0, "real encoded payload for unsolicited-audio and capture-handover checks");
         ButtonBleTest.opus = Arrays.copyOf(encoded, length);
-        buttonOnly(); requiredButtonFailures(); handovers(); generationFences(); stopCompletion(); cancellations(); controlsRecovery();
+        buttonOnly(); requiredButtonFailures(); handovers(); generationFences(); stopCompletion(); cancellations(); controlsRecovery(); stableControlsRecovery();
         System.out.println("PASS: " + assertions + " assertions across " + scenarios + " controls-only BLE host scenarios");
         System.out.println("HOST ONLY: production OmiBle/ButtonEvent/Concentus; native-close ordering, not Android thread termination or wearable acceptance");
     }

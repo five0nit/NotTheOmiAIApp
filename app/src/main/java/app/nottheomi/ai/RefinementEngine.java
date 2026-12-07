@@ -10,11 +10,26 @@ final class RefinementEngine {
     static final int WINDOW_SAMPLES = 30 * 16000;
     interface Consumer { void accept(byte[] pcm) throws Exception; }
     interface Source { void stream(Consumer consumer) throws Exception; }
-    interface Decoder { String transcribe(short[] samples) throws Exception; }
-    interface Sink {
-        void commit(long expectedOffset, long nextOffset, String text) throws Exception;
+    private interface OutputDecoder<T> { T transcribe(short[] samples) throws Exception; }
+    private interface OutputSink<T> {
+        void commit(long expectedOffset, long nextOffset, T result) throws Exception;
         void complete() throws Exception;
     }
+    interface Decoder extends OutputDecoder<String> {
+        @Override String transcribe(short[] samples) throws Exception;
+    }
+    interface Sink extends OutputSink<String> {
+        @Override void commit(long expectedOffset, long nextOffset, String text) throws Exception;
+        @Override void complete() throws Exception;
+    }
+    interface TimedDecoder extends OutputDecoder<TimedTranscript> {
+        @Override TimedTranscript transcribe(short[] samples) throws Exception;
+    }
+    interface TimedSink extends OutputSink<TimedTranscript> {
+        @Override void commit(long expectedOffset, long nextOffset, TimedTranscript result) throws Exception;
+        @Override void complete() throws Exception;
+    }
+    private interface Normalize<T> { T apply(T result, int samples) throws IOException; }
 
     static final class Paused extends InterruptedIOException {
         Paused() { super("Saved transcript refinement paused"); }
@@ -24,25 +39,50 @@ final class RefinementEngine {
 
     static void run(long totalBytes, long offsetBytes, Source source, Decoder decoder,
                     Sink sink, BooleanSupplier cancelled) throws Exception {
+        validateCheckpoint(totalBytes, offsetBytes);
+        new Pass<>(totalBytes, offsetBytes, decoder, sink, cancelled,
+                (text, samples) -> text.trim()).run(source);
+    }
+
+    /** Timings remain local to each window; sink converts with expectedOffset / 32 ms.
+     * Decoder must not retain PCM: all input copies are wiped before commit.
+     * An empty transcript still commits the audio checkpoint. No timings are invented.
+     */
+    static void runTimed(long totalBytes, long offsetBytes, Source source, TimedDecoder decoder,
+                         TimedSink sink, BooleanSupplier cancelled) throws Exception {
+        validateCheckpoint(totalBytes, offsetBytes);
+        new Pass<>(totalBytes, offsetBytes, decoder, sink, cancelled, (result, samples) -> {
+            long durationMs = (samples + 15L) / 16; // ceil to the containing millisecond
+            for (TimedTranscript.Segment segment : result.segments) {
+                if (segment.endMs > durationMs)
+                    throw new IOException("Timed transcript exceeds decode window");
+            }
+            return result;
+        }).run(source);
+    }
+
+    private static void validateCheckpoint(long totalBytes, long offsetBytes) throws IOException {
         if (totalBytes <= 0 || offsetBytes < 0 || offsetBytes > totalBytes
                 || ((totalBytes | offsetBytes) & 1) != 0) {
             throw new IOException("Invalid saved PCM checkpoint");
         }
-        new Pass(totalBytes, offsetBytes, decoder, sink, cancelled).run(source);
     }
 
-    private static final class Pass {
+    private static final class Pass<T> {
         final long total, resume;
-        final Decoder decoder;
-        final Sink sink;
+        final OutputDecoder<T> decoder;
+        final OutputSink<T> sink;
+        final Normalize<T> normalize;
         final BooleanSupplier cancelled;
         final short[] window = new short[WINDOW_SAMPLES];
         long seen, committed;
         int count;
 
-        Pass(long total, long resume, Decoder decoder, Sink sink, BooleanSupplier cancelled) {
+        Pass(long total, long resume, OutputDecoder<T> decoder, OutputSink<T> sink,
+             BooleanSupplier cancelled, Normalize<T> normalize) {
             this.total = total; this.resume = resume; this.committed = resume;
             this.decoder = decoder; this.sink = sink; this.cancelled = cancelled;
+            this.normalize = normalize;
         }
 
         void check() throws Paused {
@@ -81,17 +121,19 @@ final class RefinementEngine {
             check();
             short[] samples = count == window.length ? window : Arrays.copyOf(window, count);
             int used = count;
-            String text;
-            try { text = decoder.transcribe(samples); }
+            T result;
+            try { result = decoder.transcribe(samples); }
             finally {
                 Arrays.fill(samples, (short) 0);
                 Arrays.fill(window, (short) 0);
                 count = 0;
             }
             check(); // Never commit a result from preempted native work.
-            if (text == null) throw new IOException("Refinement returned no result");
+            if (result == null) throw new IOException("Refinement returned no result");
+            result = normalize.apply(result, used);
+            check();
             long next = committed + used * 2L;
-            sink.commit(committed, next, text.trim());
+            sink.commit(committed, next, result);
             committed = next;
         }
     }

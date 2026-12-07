@@ -109,6 +109,8 @@ public class Context {
 'android/os/Handler.java': '''package android.os; public class Handler {
  static java.util.concurrent.ConcurrentLinkedQueue<Runnable> queue=new java.util.concurrent.ConcurrentLinkedQueue<>();
  public Handler(Looper l){} public boolean post(Runnable r){queue.add(r);return true;}
+ public boolean postDelayed(Runnable r,long delay){return true;}
+ public void removeCallbacks(Runnable r){queue.removeIf(task->task==r);}
  public static void drain(){Runnable r;while((r=queue.poll())!=null)r.run();}
 }''',
 'android/os/PowerManager.java': '''package android.os; public class PowerManager {
@@ -180,6 +182,25 @@ public class AudioRecord {
  public void reset(){resets++;}
  public void close(){closed++;}
 }''',
+# Explicit coordinator spy, not an import implementation. Object arguments keep
+# this shared literal usable by the phone-only harness without any OmiBle types.
+'app/nottheomi/ai/OmiStorageSession.java': '''package app.nottheomi.ai;
+public final class OmiStorageSession {
+ public static volatile boolean busy;
+ public static volatile int attaches,detaches,updates,received,failed;
+ public static volatile android.content.Context attachedContext;
+ public static volatile Object attachedTransport,updatedTransport,updatedState,receivedTransport,receivedBatch,failedTransport;
+ public static volatile String failedReason;
+ public static final java.util.List<Object> detachedTransports=new java.util.concurrent.CopyOnWriteArrayList<>();
+ public static boolean busy(){return busy;}
+ public static synchronized void attach(android.content.Context context,Object transport){
+  attachedContext=context;attachedTransport=transport;attaches++;
+ }
+ public static synchronized void detach(Object transport){detachedTransports.add(transport);detaches++;}
+ public static synchronized void update(Object transport,Object state){updatedTransport=transport;updatedState=state;updates++;}
+ public static synchronized void received(Object transport,Object batch){receivedTransport=transport;receivedBatch=batch;received++;}
+ public static synchronized void failed(Object transport,String reason){failedTransport=transport;failedReason=reason;failed++;}
+}''',
 'app/nottheomi/ai/OmiCaptureService.java': 'package app.nottheomi.ai; public class OmiCaptureService {public static volatile boolean active;}',
 'app/nottheomi/ai/R.java': 'package app.nottheomi.ai; public class R {public static class drawable {public static final int ic_wave=1;}}',
 'app/nottheomi/ai/PreviewModelInstaller.java': '''package app.nottheomi.ai; public class PreviewModelInstaller {
@@ -226,6 +247,68 @@ public class Recordings {
  public static int total(){synchronized(audio){return audio.stream().mapToInt(a->a.length).sum();}}
 }'''
 }
+# Separate generated test keeps the existing phone scenarios/source untouched and
+# is intentionally outside STUBS (the Omi harness only borrows that literal).
+STORAGE_BUSY_TEST = '''package app.nottheomi.ai;
+import android.app.Service;
+import android.content.Intent;
+import android.media.AudioRecord;
+import android.os.Handler;
+import android.os.PowerManager;
+import java.lang.reflect.Field;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+public final class CaptureStorageBusyHostTest {
+ private static int assertions;
+ private static Object field(CaptureService service,String name)throws Exception{
+  Field f=CaptureService.class.getDeclaredField(name);f.setAccessible(true);return f.get(service);
+ }
+ private static void check(boolean value,String message){assertions++;if(!value)throw new AssertionError(message);}
+ public static void main(String[] args)throws Exception{
+  CaptureService service=new CaptureService();service.onCreate();
+  PreviewModel.gate=new CountDownLatch(1);
+  try {
+   OmiStorageSession.busy=true;
+   for(int id=1;id<=3;id++){
+    check(service.onStartCommand(new Intent().setAction(CaptureService.ACTION_START),0,id)==Service.START_NOT_STICKY,
+      "busy start remains nonsticky");
+    Handler.drain();
+    check(!CaptureService.active && field(service,"owner")==null && field(service,"worker")==null,
+      "busy import cannot allocate a phone capture owner or worker");
+    check(Service.foregroundStarts==0 && Service.foregroundStops==0 && Service.selfStops==id,
+      "each rejected start stops itself without foreground allocation");
+    check(CaptureService.state.equals("Stopped — Finish or cancel the stored-audio import before recording"),
+      "busy import rejection is explicit");
+    check(PreviewModelInstaller.entered.getCount()==1 && PreviewModel.created==0 && PreviewRecognizer.created==0,
+      "busy start does not prepare or load speech");
+    check(AudioRecord.instances==0 && AudioRecord.starts==0 && Recordings.created==0 && Recordings.finished==0,
+      "busy start never opens microphone or archive");
+    check(PowerManager.held==0 && RefinementJobService.pauses==0 && RefinementJobService.schedules==0,
+      "busy start acquires no wake lease or refinement ownership");
+    check(OmiStorageSession.busy && OmiStorageSession.attaches==0 && OmiStorageSession.detaches==0
+      && OmiStorageSession.updates==0 && OmiStorageSession.received==0 && OmiStorageSession.failed==0,
+      "rejection cannot cancel or mutate the existing import");
+   }
+   OmiStorageSession.busy=false;
+   check(service.onStartCommand(new Intent().setAction(CaptureService.ACTION_START),0,4)==Service.START_NOT_STICKY,
+     "cleared busy flag allows an explicit retry");
+   check(PreviewModel.entered.await(3,TimeUnit.SECONDS),"retry reaches gated real capture worker");
+   check(CaptureService.active && Service.foregroundStarts==1 && RefinementJobService.pauses==1,
+     "busy guard is not an unconditional start rejection");
+  } finally {
+   OmiStorageSession.busy=false;service.onDestroy();PreviewModel.gate.countDown();
+   Thread worker=(Thread)field(service,"worker");
+   if(worker!=null){worker.join(5000);check(!worker.isAlive(),"retry worker exits after cancellation");}
+   Handler.drain();
+  }
+  check(!CaptureService.active && PowerManager.held==0 && Service.foregroundStops==1,"retry teardown releases ownership");
+  check(PreviewModel.created==1 && PreviewModel.closed==1 && PreviewRecognizer.created==0,
+    "cancelled gated model closes without starting a recognizer");
+  check(AudioRecord.instances==0 && Recordings.created==0 && RefinementJobService.schedules==1,
+    "retry cancellation allocates no microphone/archive and resumes refinement once");
+  System.out.println("CaptureStorageBusyHostTest PASS storage_busy: "+assertions+" assertions");
+ }
+}'''
 with tempfile.TemporaryDirectory(prefix='hermes-verify-phone-capture-') as tmp:
     directory = pathlib.Path(tmp)
     java = directory / 'src'
@@ -235,6 +318,7 @@ with tempfile.TemporaryDirectory(prefix='hermes-verify-phone-capture-') as tmp:
         target = java / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(textwrap.dedent(content))
+    (java / 'app/nottheomi/ai/CaptureStorageBusyHostTest.java').write_text(textwrap.dedent(STORAGE_BUSY_TEST))
     subprocess.run(['javac', '--release', '17', '-d', str(classes),
                     *map(str, java.rglob('*.java')), str(source / 'CaptureService.java'),
                     str(source / 'LiveTranscript.java'),
@@ -245,4 +329,6 @@ with tempfile.TemporaryDirectory(prefix='hermes-verify-phone-capture-') as tmp:
     for scenario in scenarios:
         subprocess.run(['java', '-cp', str(classes), 'app.nottheomi.ai.CaptureServiceHostTest', scenario],
                        check=True, timeout=15)
-    print(f'CaptureService host PASS: {len(scenarios)} scenarios (Android/native/storage doubles).')
+    subprocess.run(['java', '-cp', str(classes), 'app.nottheomi.ai.CaptureStorageBusyHostTest'],
+                   check=True, timeout=15)
+    print(f'CaptureService host PASS: {len(scenarios) + 1} scenarios (Android/native/storage doubles).')

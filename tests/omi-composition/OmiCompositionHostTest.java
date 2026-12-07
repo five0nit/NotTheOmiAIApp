@@ -19,7 +19,7 @@ public final class OmiCompositionHostTest {
     static final UUID CODEC = UUID.fromString("19b10002-e8f2-537e-4f6c-d104768a1214");
     static final UUID CCC = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
     static final AtomicReference<Throwable> backgroundFailure = new AtomicReference<>();
-    static final OmiCaptureService service = new OmiCaptureService();
+    static OmiCaptureService service = new OmiCaptureService();
     static BluetoothGatt remote;
     static BluetoothGattCharacteristic audio, codec;
     static BluetoothGattDescriptor ccc;

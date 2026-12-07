@@ -19,10 +19,13 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.text.InputFilter;
+import android.text.InputType;
 import android.view.View;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
@@ -36,6 +39,7 @@ import java.util.Set;
 /** Opening settings/discovery never connects or records. Idle controls require an explicit tap. */
 public final class OmiSettingsActivity extends Activity {
     public static final String CONNECT_AFTER_SELECTION="connect_after_selection";
+    public static final String BATTERY_ONLY="battery_only";
     private boolean connectAfterSelection, initialScan;
     private static final int INK=0xff191c18, MUTED=0xff646a61, PAPER=0xfff5f2eb;
     private final Handler main=new Handler(Looper.getMainLooper());
@@ -45,8 +49,17 @@ public final class OmiSettingsActivity extends Activity {
     private Button scanButton, forgetButton, readButton, applyButton, controlsButton, singleTarget, doubleTarget;
     private Spinner singleAction, doubleAction, tripleAction, quadrupleAction, quintupleAction, profileSpinner;
     private Button tripleTarget, quadrupleTarget, quintupleTarget, torchPermission;
+    private TextView speechStatus;
+    private Button speechStop;
+    private SpeechPlayback speechPreview;
+    private SoundboardPicker soundboardPicker;
+    private AlertDialog speechDialog;
+    private TextView speechDialogStatus;
     private TextView torchStatus;
     private NotificationControls notificationControls;
+    private CallControls callControls;
+    private OmiStorageControls storageControls;
+    private OmiStabilityControls stabilityControls;
     private final java.util.Map<Spinner,Integer> syncedSelections=new java.util.IdentityHashMap<>();
     private String pendingProfile="everyday";
     private int pendingGesture;
@@ -86,15 +99,18 @@ public final class OmiSettingsActivity extends Activity {
         scanButton=addButton("Find nearby Omi",this::scan);
         forgetButton=addButton("Forget selected device",()->{
             if(connectionBusy())return;
+            if(!disarmBeforeSelection())return;
             preferences(this).edit().remove("address").remove("name").apply();refresh();
         });
-        scanStatus=label(connectAfterSelection?"Choose your Omi to connect and start recording automatically. Scanning alone does not record.":"Select a device, then connect for buttons below, or start recording from Home. Scanning does not record audio.",13,MUTED);
+        scanStatus=label(connectAfterSelection?(getIntent().getBooleanExtra(BATTERY_ONLY,false)?"Choose your Omi to connect for battery. No audio will be recorded.":"Choose your Omi to connect and start recording automatically. Scanning alone does not record."):"Select a device, then connect for battery below, or start recording from Home. Scanning does not record audio.",13,MUTED);
         devices=new LinearLayout(this);devices.setOrientation(LinearLayout.VERTICAL);page.addView(devices);
         label("LIVE CONNECTION",12,MUTED);live=label("Disconnected",14,INK);
         live.setTag("omi.connection.status");
-        controlsButton=addButton("Connect for buttons — no recording",this::toggleControls);
+        controlsButton=addButton("Connect for battery — no recording",this::toggleControls);
         controlsButton.setTag("omi.controls.connect");
-        label("Button-only mode stays connected to your Omi while idle. No audio is saved until you choose Start recording or Start / stop recording. Stop & save returns to button-only mode; Disconnect buttons ends the idle connection.",13,MUTED);
+        label("Standby prepares mandatory button controls before optional battery reads, then reads battery about once a minute without recording. Missing button support is reported as degraded; battery may remain unavailable. Reports older than two minutes are marked stale; unavailable reports stay unknown. No audio is saved until you choose Start recording or Start / stop recording. Stop & save returns to standby; Disconnect Omi ends the idle connection and disarms restoration.",13,MUTED);
+        stabilityControls=OmiStabilityControls.attach(this,page,state);
+        storageControls=OmiStorageControls.attach(this,page);
         label("Notification vibrations",22,INK);
         label("Configurable pulses on supported modern Omi firmware for new notifications. Off by default. Works on your existing recording or button-only connection; never starts recording or connects by itself. The All notifications filter includes silent and grouped posts, even during phone Do Not Disturb. Choose Alerting only below for the previous filtering. Bursts are limited to one pattern per 1.5 seconds; busy or disconnected events are skipped, never replayed.",13,MUTED);
         notificationToggle=new Switch(this);notificationToggle.setText("Notification vibrations");
@@ -115,6 +131,7 @@ public final class OmiSettingsActivity extends Activity {
         });
         label("Android notification access is optional and separate from this switch. The app uses notification event metadata only, not message text. Nothing is saved, uploaded or sent to your Omi except the vibration command. Turning this switch off stops future pulses even if access stays granted.",13,MUTED);
         notificationControls=NotificationControls.attach(this,page);
+        callControls=CallControls.attach(this,page);
         label("Light brightness",22,INK);
         label("Available on an existing recording or button-only connection, if your firmware supports it. First read the current value. Changing the wearable light does not change recording mode.",13,MUTED);
         led=label("",14,INK);readButton=addButton("Read current brightness",OmiCaptureService::readLedBrightness);
@@ -148,7 +165,7 @@ public final class OmiSettingsActivity extends Activity {
             }
             public void onNothingSelected(AdapterView<?> parent){}
         });
-        label("Everyday keeps your existing mappings. Meeting and Music keep independent mappings and phone shortcuts. Music starts with play/pause and next track. Switching profiles cancels pending gestures. Notification settings are shared across profiles.",13,MUTED);
+        label("Everyday keeps your existing mappings. Meeting and Music keep independent mappings, phone shortcuts and spoken text. Music starts with play/pause and next track. Switching profiles cancels pending gestures. Notification settings are shared across profiles.",13,MUTED);
         singleAction=actionSpinner(ButtonEvent.SINGLE,"Single press");
         singleTarget=addButton("",()->chooseTarget(ButtonEvent.SINGLE));singleTarget.setTag("omi.target.single");
         doubleAction=actionSpinner(ButtonEvent.DOUBLE,"Double press");
@@ -161,6 +178,11 @@ public final class OmiSettingsActivity extends Activity {
         quintupleTarget=addButton("",()->chooseTarget(ButtonEvent.QUINTUPLE));quintupleTarget.setTag("omi.target.quintuple");
         label("Four/five start with No action. Triple-only keeps its existing 650 ms grouping. Assigning four or five extends the grouping window to 950 or 1250 ms from the first received tap event; lower counts wait for that window so they do not fire first. Separate nearby presses can combine. No higher actions keeps original single/double timing.",13,MUTED);
         label("Smart action bookmarks while recording and plays/pauses music while idle. Pause music → start recording requests Pause first, then starts recording only when idle; it never toggles an active recording off. Android does not acknowledge whether the player actually paused.",13,MUTED);
+
+        label("Spoken text",22,INK);
+        label("Choose Speak saved text above, then edit its text. Each press count and profile keeps its own encrypted note (up to 1,000 characters). Choose Phone default or a bundled male/character voice. All speech generates offline and uses the phone speaker, at your media volume — not headphones. Another press replaces speech; no audio file is saved or sent. Works with Omi connected for controls; recording is not required. An active microphone can hear the speaker.",13,MUTED);
+        speechStatus=label("",13,MUTED);speechStatus.setTag("omi.speech.status");
+        speechStop=addButton("Stop audio",()->{SpeechPlayback.stop();refresh();});speechStop.setTag("omi.speech.stop");
         label("Phone flashlight",22,INK);
         torchStatus=label("",14,INK);torchStatus.setTag("omi.torch.status");
         torchPermission=addButton("Allow flashlight permission",()->{
@@ -176,9 +198,9 @@ public final class OmiSettingsActivity extends Activity {
         label("Compatibility: stock Omi BLE with 16 kHz Opus audio. Unsupported codecs and missing controls are reported, never guessed. Gaps stop and save rather than silently joining missing audio.",13,MUTED);
         refresh();
     }
-    @Override protected void onResume(){super.onResume();ButtonActions.onResume(this);resumed=true;syncActions();refresh();main.post(ticker);if(initialScan){initialScan=false;main.post(this::scan);}}
-    @Override protected void onPause(){ButtonActions.onPause(this);resumed=false;main.removeCallbacks(ticker);stopScan();super.onPause();}
-    @Override protected void onDestroy(){main.removeCallbacksAndMessages(null);super.onDestroy();}
+    @Override protected void onResume(){super.onResume();ButtonActions.onResume(this);resumed=true;syncActions();refresh();OmiCaptureService.refreshCallVibrations();main.post(ticker);if(initialScan){initialScan=false;main.post(this::scan);}}
+    @Override protected void onPause(){ButtonActions.onPause(this);resumed=false;main.removeCallbacks(ticker);stopScan();if(speechPreview!=null){speechPreview.stopOwned();speechPreview=null;}if(soundboardPicker!=null){soundboardPicker.dismiss();soundboardPicker=null;}super.onPause();}
+    @Override protected void onDestroy(){main.removeCallbacksAndMessages(null);if(stabilityControls!=null)stabilityControls.detach();if(speechDialog!=null)speechDialog.dismiss();if(soundboardPicker!=null)soundboardPicker.dismiss();super.onDestroy();}
     private int dp(int x){return Math.round(x*getResources().getDisplayMetrics().density);}
     private TextView label(String text,int size,int color){TextView t=new TextView(this);t.setText(text);t.setTextSize(size);t.setTextColor(color);t.setPadding(0,dp(10),0,dp(6));if(size>=22)t.setTypeface(null,Typeface.BOLD);page.addView(t);return t;}
     private Button button(String title,Runnable action){Button b=new Button(this);b.setText(title);b.setAllCaps(false);b.setTextColor(INK);GradientDrawable bg=new GradientDrawable();bg.setColor(0xffe5e8df);bg.setCornerRadius(dp(12));b.setBackground(bg);b.setPadding(dp(12),dp(8),dp(12),dp(8));b.setMinHeight(dp(50));b.setOnClickListener(v->action.run());return b;}
@@ -191,8 +213,8 @@ public final class OmiSettingsActivity extends Activity {
         forgetButton.setEnabled(!busy&&!address.isEmpty());
         for(int i=0;i<devices.getChildCount();i++)devices.getChildAt(i).setEnabled(!busy);
         controlsButton.setEnabled(!active&&(OmiCaptureService.controlsActive||!address.isEmpty()));
-        controlsButton.setText(OmiCaptureService.controlsActive?"Disconnect buttons":"Connect for buttons — no recording");
-        live.setText(connectionStatus()+"\n"+OmiCaptureService.transport+(OmiCaptureService.battery>=0?" · Battery "+OmiCaptureService.battery+"%":" · Battery unknown"));
+        controlsButton.setText(OmiCaptureService.controlsActive?"Disconnect Omi":"Connect for battery — no recording");
+        live.setText(connectionStatus()+"\n"+OmiCaptureService.transport+" · "+OmiCaptureService.batteryStatus());
         OmiBle.LedState value=OmiCaptureService.ledState;
         led.setText(value==null?"Not connected":value.message+(value.brightness>=0?"\nReported brightness: "+value.brightness+"%":""));
         readButton.setEnabled(busy&&value!=null&&!value.busy);
@@ -205,8 +227,13 @@ public final class OmiSettingsActivity extends Activity {
         if(quintupleTarget!=null)refreshAction(quintupleAction,quintupleTarget,ButtonEvent.QUINTUPLE);
         if(profileSpinner!=null)profileSpinner.setEnabled(pendingProvider==null);
         if(torchStatus!=null){torchStatus.setText(TorchControl.status(this));torchPermission.setEnabled(!TorchControl.permissionGranted(this));}
+        if(speechStatus!=null){speechStatus.setText(SpeechPlayback.status());speechStop.setEnabled(SpeechPlayback.busy());}
+        if(speechPreview!=null&&speechDialogStatus!=null)speechDialogStatus.setText(SpeechPlayback.status());
         presses.setText(OmiCaptureService.lastButton);
         refreshNotificationSettings();
+        if(callControls!=null)callControls.refresh();
+        if(storageControls!=null)storageControls.refresh();
+        if(stabilityControls!=null)stabilityControls.refresh();
     }
 
     private void refreshNotificationSettings(){
@@ -235,7 +262,7 @@ public final class OmiSettingsActivity extends Activity {
     private static boolean connectionBusy(){return OmiCaptureService.active||OmiCaptureService.controlsActive;}
     static String connectionStatus(){
         if(OmiCaptureService.active)return OmiCaptureService.state;
-        if(OmiCaptureService.controlsActive)return "Button-only connection — no audio saved";
+        if(OmiCaptureService.controlsActive)return OmiCaptureService.controlsState+" — no audio saved";
         return "Disconnected — no audio saved";
     }
     private Spinner actionSpinner(int event,String title){
@@ -276,13 +303,16 @@ public final class OmiSettingsActivity extends Activity {
     private void refreshAction(Spinner spinner,Button target,int event){
         // Never reset selection on the status ticker: a user selection may await its layout callback.
         spinner.setEnabled(true);
-        boolean shortcut="shortcut".equals(ButtonActions.action(this,event));
-        target.setVisibility(shortcut?View.VISIBLE:View.GONE);
-        target.setText("Choose / change: "+ButtonActions.targetLabel(this,event));
+        String action=ButtonActions.action(this,event);
+        boolean speech="speak_text".equals(action),shortcut="shortcut".equals(action),sound="soundboard".equals(action);
+        target.setVisibility(shortcut||speech||sound?View.VISIBLE:View.GONE);
+        target.setText(sound?"Soundboard · "+Soundboard.label(this,event):speech?"Edit spoken text · "+ButtonEvent.label(event):"Choose / change: "+ButtonActions.targetLabel(this,event));
         target.setEnabled(pendingProvider==null);
     }
     private void chooseTarget(int event){
         if(!ButtonActions.gesture(event)||pendingProvider!=null)return;
+        if("speak_text".equals(ButtonActions.action(this,event))){editSpeech(event);return;}
+        if("soundboard".equals(ButtonActions.action(this,event))){showSoundboard(event);return;}
         List<ButtonActions.Choice> choices;
         try{choices=ButtonActions.choices(this);}catch(RuntimeException unavailable){shortcutStatus.setText("Phone apps could not be listed. Your previous target is unchanged.");return;}
         if(choices.isEmpty()){shortcutStatus.setText("No supported exported shortcut providers or launchable apps are available. Your previous target is unchanged.");return;}
@@ -290,6 +320,58 @@ public final class OmiSettingsActivity extends Activity {
         new AlertDialog.Builder(this).setTitle(ButtonEvent.label(event)+" phone shortcut")
             .setItems(labels,(dialog,index)->beginTargetSelection(event,choices.get(index)))
             .setNegativeButton("Cancel",null).show();
+    }
+    private void showSoundboard(int event){
+        if(soundboardPicker!=null)soundboardPicker.dismiss();
+        if(speechDialog!=null)speechDialog.dismiss();
+        soundboardPicker=SoundboardPicker.show(this,event,()->{syncActions();refresh();});
+    }
+    private void editSpeech(int event){
+        String profile=ButtonActions.profile(this);
+        EditText input=new EditText(this);input.setTag("omi.speech.text");
+        input.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        input.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        input.setMinLines(3);input.setMaxLines(5);input.setSaveEnabled(false);
+        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(SpeechNotes.MAX_TEXT)});
+        input.setHint("Text to play through your phone speaker");input.setContentDescription("Spoken text");
+        Spinner voice=new Spinner(this);voice.setTag("omi.speech.voice");voice.setContentDescription("Offline speech voice");voice.setSaveEnabled(false);
+        ArrayAdapter<String> voiceAdapter=new ArrayAdapter<>(this,android.R.layout.simple_spinner_item,SpeechVoices.LABELS);
+        voiceAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);voice.setAdapter(voiceAdapter);
+        try{SpeechNotes.Note note=SpeechNotes.readNote(this,profile,event);input.setText(note.text);voice.setSelection(SpeechVoices.index(note.voice));}
+        catch(Exception unavailable){input.setError("Saved text unavailable. Enter and save a replacement.");}
+        LinearLayout body=new LinearLayout(this);body.setOrientation(LinearLayout.VERTICAL);body.setPadding(dp(20),0,dp(20),0);
+        body.addView(input,new LinearLayout.LayoutParams(-1,-2));
+        body.addView(voice,new LinearLayout.LayoutParams(-1,dp(52)));
+        TextView voiceInfo=new TextView(this);voiceInfo.setText(SpeechVoices.DETAILS[voice.getSelectedItemPosition()]);body.addView(voiceInfo);
+        TextView help=new TextView(this);help.setText("Up to 1,000 characters. Save quietly prepares encrypted audio for faster button playback. New speech takes a moment to generate offline. Preview plays aloud; blank Save clears text, voice and prepared audio.");help.setPadding(0,dp(8),0,dp(8));body.addView(help);
+        TextView result=new TextView(this);result.setText("Choose a voice, then Preview or Save.");body.addView(result);
+        Button stopPreview=new Button(this);stopPreview.setText("Stop preview");stopPreview.setTag("omi.speech.stop");body.addView(stopPreview);
+        stopPreview.setOnClickListener(v->{if(speechPreview!=null){speechPreview.stopOwned();speechPreview=null;}result.setText(SpeechPlayback.status());});
+        voice.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener(){
+            public void onItemSelected(AdapterView<?> parent,View selected,int position,long id){
+                if(position<0||position>=SpeechVoices.IDS.length)return;
+                if(speechPreview!=null){speechPreview.stopOwned();speechPreview=null;}
+                voiceInfo.setText(SpeechVoices.DETAILS[position]);
+            }
+            public void onNothingSelected(AdapterView<?> parent){}
+        });
+        ScrollView scroll=new ScrollView(this);scroll.addView(body);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle(ButtonEvent.label(event)+" · spoken text").setView(scroll)
+            .setNegativeButton("Cancel",null).setPositiveButton("Save",null).setNeutralButton("Preview",null).create();
+        speechDialog=dialog;speechDialogStatus=result;
+        dialog.setOnShowListener(ignored->{
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+                if(!profile.equals(ButtonActions.profile(this))){result.setText("Profile changed — reopen this editor.");return;}
+                try{SpeechNotes.save(this,profile,event,input.getText().toString(),SpeechVoices.IDS[voice.getSelectedItemPosition()]);dialog.dismiss();SpeechPlayback.prepareMapping(this,profile,event);refresh();}
+                catch(Exception unavailable){result.setText("Could not save encrypted text. Keep this text and retry.");}
+            });
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v->{
+                if(speechPreview!=null)speechPreview.stopOwned();
+                speechPreview=SpeechPlayback.play(this,input.getText().toString(),SpeechVoices.IDS[voice.getSelectedItemPosition()]);result.setText(SpeechPlayback.status());refresh();
+            });
+        });
+        dialog.setOnDismissListener(ignored->{if(speechPreview!=null){speechPreview.stopOwned();speechPreview=null;}input.setText("");speechDialog=null;speechDialogStatus=null;});
+        dialog.show();
     }
     void beginTargetSelection(int event,ButtonActions.Choice choice){
         if(!ButtonActions.gesture(event)||choice==null||pendingProvider!=null)return;
@@ -306,6 +388,7 @@ public final class OmiSettingsActivity extends Activity {
     }
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
+        if(stabilityControls!=null&&stabilityControls.activityResult(request,result,data))return;
         if(request!=SHORTCUT_REQUEST)return;
         int event=pendingGesture;ComponentName provider=pendingProvider;pendingGesture=0;pendingProvider=null;
         boolean saved=pendingProfile.equals(ButtonActions.profile(this))&&ButtonActions.acceptProviderResult(this,event,provider,result,data);
@@ -315,6 +398,7 @@ public final class OmiSettingsActivity extends Activity {
     }
     @Override protected void onSaveInstanceState(Bundle state){
         super.onSaveInstanceState(state);
+        if(stabilityControls!=null)stabilityControls.save(state);
         state.putInt("button.pending_gesture",pendingGesture);
         state.putString("button.pending_profile",pendingProfile);
         if(pendingProvider!=null)state.putString("button.pending_provider",pendingProvider.flattenToString());
@@ -335,7 +419,7 @@ public final class OmiSettingsActivity extends Activity {
     private void toggleControls(){
         if(OmiCaptureService.active){scanStatus.setText("Stop & save before disconnecting buttons.");return;}
         stopScan();
-        if(OmiCaptureService.controlsActive){pendingControls=false;OmiCaptureService.requestDisconnect();refresh();return;}
+        if(OmiCaptureService.controlsActive){pendingControls=false;OmiCaptureService.requestDisconnect(this);refresh();return;}
         if(preferences(this).getString("address","").isEmpty()){scanStatus.setText("Select an Omi before connecting for buttons.");return;}
         pendingControls=true;continueControlsConnect();
     }
@@ -381,9 +465,10 @@ public final class OmiSettingsActivity extends Activity {
                     if(!resumed||!scanning||generation!=scanGeneration||!seen.add(address))return;
                     Button choose=button(name+"\n"+address,()->{
                         if(connectionBusy())return;
+                        if(!disarmBeforeSelection())return;
                         preferences(OmiSettingsActivity.this).edit().putString("address",address).putString("name",name).apply();stopScan();
                         if(connectAfterSelection){setResult(RESULT_OK);finish();}
-                        else{scanStatus.setText("Device selected. Connect for buttons below without recording, or start recording from Home.");refresh();}
+                        else{scanStatus.setText("Device selected. Connect for battery below without recording, or start recording from Home.");refresh();}
                     });devices.addView(choose,new LinearLayout.LayoutParams(-1,-2));
                 });}
                 public void onPcm(short[] samples){}
@@ -395,6 +480,13 @@ public final class OmiSettingsActivity extends Activity {
             main.postDelayed(()->{if(scanning&&generation==scanGeneration){stopScan();scanStatus.setText(seen.isEmpty()?"No Omi found. Wake the device, keep it nearby, and close other Omi apps. Then try again.":"Scan finished. Select your Omi above.");}},15000);
         }catch(SecurityException denied){stopScan();scanStatus.setText("Bluetooth permission was removed. Allow Nearby devices in app settings, then try again.");}
         catch(RuntimeException failure){stopScan();scanStatus.setText("Bluetooth discovery could not start. Check Nearby devices permission and Bluetooth.");}
+    }
+    private boolean disarmBeforeSelection(){
+        if(!OmiControlsPersistence.disarm(this)){
+            scanStatus.setText("Could not persist restoration disarm. Device selection is unchanged; restoration is inhibited.");return false;
+        }
+        if(stabilityControls!=null)stabilityControls.selectionChanging();
+        return true;
     }
     private void stopScan(){++scanGeneration;scanning=false;if(scanner!=null){scanner.stop();scanner=null;}if(scanButton!=null)refresh();}
     @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] results){
@@ -408,6 +500,8 @@ public final class OmiSettingsActivity extends Activity {
             else{pendingControls=false;scanStatus.setText("Button-only connection not started. Allow notifications for the visible connection and tap-to-run shortcuts, then connect again.");}
         }else if(code==TORCH_PERMISSION){
             refresh();
+        }else if(code==CallControls.PHONE_PERMISSION){
+            if(callControls!=null)callControls.onPermissionResult();
         }
     }
 }

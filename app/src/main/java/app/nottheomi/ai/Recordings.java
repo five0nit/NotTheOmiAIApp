@@ -70,6 +70,7 @@ public final class Recordings {
     private final StoreDatabase helper;
     private final SQLiteDatabase db;
     private final SecretKey key;
+    private final SpeakerStore speakers;
     private final String storagePath;
     private final Map<String, Integer> readers = new HashMap<>();
     // Only authenticated byte counts plus ciphertext fingerprints, never plaintext titles/text.
@@ -127,6 +128,14 @@ public final class Recordings {
             helper.close();
             throw failure;
         }
+        speakers = new SpeakerStore(db, new SpeakerStore.Crypto() {
+            public byte[] encrypt(String id, String kind, long sequence, byte[] plain) throws Exception {
+                return Recordings.this.encrypt(id, kind, sequence, plain);
+            }
+            public byte[] decrypt(String id, String kind, long sequence, byte[] envelope, int limit) throws Exception {
+                return Recordings.this.decrypt(id, kind, sequence, envelope, limit);
+            }
+        });
     }
 
     /** text selects completed refinement, liveText always retains the original draft.
@@ -225,6 +234,76 @@ public final class Recordings {
             metadata.autoRefine = true;
             transaction(() -> saveMetadata(metadata, true));
             return new Session(metadata, "");
+        }
+    }
+
+    interface OmiImportWriter { void writeAndVerify(boolean existing) throws Exception; }
+
+    /** One bounded historical import, isolated from live capture. The callback must verify
+     * decrypted PCM against the decoder before returning, including on duplicate retries.
+     * The lock is intentionally held for the whole off-UI-thread operation: no create,
+     * recovery, delete or second import can take ownership of its partial archive.
+     */
+    boolean withOmiImport(String id, long createdAt, OmiImportWriter writer,
+                          BooleanSupplier cancelled) throws Exception {
+        if (id == null || !id.matches("omi-import-v1-[0-9a-f]{64}") || writer == null
+                || cancelled == null || createdAt <= 0) {
+            throw new IllegalArgumentException("Invalid historical import identity.");
+        }
+        synchronized (lock) {
+            checkLibraryCancelled(cancelled);
+            Metadata prior = exists(id) ? loadMetadata(id) : null;
+            for (Metadata item : allMetadata()) {
+                if (ACTIVE.equals(item.status)
+                        && !(item.id.equals(id) && item.omiImportPending)) {
+                    throw new IllegalStateException("Stop live recording before importing Omi history.");
+                }
+            }
+            if (prior != null && !prior.omiImportPending) {
+                if (!"imported".equals(prior.status) || prior.bytes == 0)
+                    throw new CorruptRecordingException("historical import identity collision");
+                writer.writeAndVerify(true);
+                checkLibraryCancelled(cancelled);
+                return true;
+            }
+            if (readers.containsKey(id))
+                throw new IllegalStateException("Wait for playback or export before retrying this import.");
+            // Only this exact authenticated pending import may be reclaimed after death.
+            // recoverInterrupted leaves its flag intact and autoRefine=false; a partial
+            // archive can never become a verified duplicate or queued transcript.
+            checkCapacity(totalBytesLocked(), 0);
+            Metadata metadata = new Metadata();
+            metadata.id = id;
+            metadata.createdAt = createdAt;
+            metadata.title = "Imported Omi audio";
+            metadata.status = ACTIVE;
+            metadata.omiImportPending = true;
+            transaction(() -> {
+                if (prior != null) db.delete("sessions", "id=?", new String[]{id});
+                saveMetadata(metadata, true);
+            });
+            try {
+                writer.writeAndVerify(false);
+                checkLibraryCancelled(cancelled);
+                Metadata completed = loadMetadata(id);
+                if (!completed.omiImportPending || !ACTIVE.equals(completed.status)
+                        || completed.bytes == 0)
+                    throw new CorruptRecordingException("unfinished historical import");
+                transaction(() -> {
+                    completed.status = "imported";
+                    completed.omiImportPending = false;
+                    completed.autoRefine = true;
+                    enqueueRefinement(completed);
+                    saveMetadata(completed, false);
+                });
+                return false;
+            } catch (Exception | Error failure) {
+                // No BLE access or device acknowledgements. Never delete a completed
+                // duplicate, an unrelated archive, or the current live recording.
+                try { transaction(() -> db.delete("sessions", "id=?", new String[]{id})); }
+                catch (Exception cleanup) { failure.addSuppressed(cleanup); }
+                throw failure;
+            }
         }
     }
 
@@ -363,6 +442,15 @@ public final class Recordings {
     /** Compare-and-set an even PCM byte offset and optional text in one transaction. */
     public void commitRefinementBatch(String id, long expectedOffset, long nextOffset, String text)
             throws Exception {
+        commitRefinementBatch(id, expectedOffset, nextOffset, text, null);
+    }
+
+    void commitTimedRefinementBatch(String id, long before, long after, TimedTranscript text) throws Exception {
+        commitRefinementBatch(id, before, after, text.text(), text);
+    }
+
+    private void commitRefinementBatch(String id, long expectedOffset, long nextOffset, String text,
+                                       TimedTranscript timed) throws Exception {
         if (text == null || expectedOffset < 0 || nextOffset <= expectedOffset
                 || (expectedOffset & 1) != 0 || (nextOffset & 1) != 0) {
             throw new IllegalArgumentException("An advancing PCM16 checkpoint and text are required.");
@@ -397,6 +485,13 @@ public final class Recordings {
                     }
                     item.offsetBytes = nextOffset;
                     saveRefinement(item, false);
+                    if (timed != null) {
+                        SpeakerStore.State speaker = speakers.load(id);
+                        // Legacy partial refinements may have no timing prefix. A separate
+                        // bounded pass fills it without altering the selected transcript.
+                        if (speaker != null && speaker.timingOffset == expectedOffset)
+                            speakers.timing(id, expectedOffset, nextOffset, timed);
+                    }
                 });
             }
         } finally { Arrays.fill(encoded, (byte) 0); }
@@ -477,6 +572,7 @@ public final class Recordings {
         item.state = PENDING;
         item.totalBytes = metadata.bytes;
         saveRefinement(item, true);
+        speakers.enqueue(metadata.id, metadata.bytes);
         metadata.refinementQueued = true;
     }
 
@@ -636,6 +732,110 @@ public final class Recordings {
         synchronized (lock) { return totalBytesLocked(); }
     }
 
+    /** Optional user-edited people labels. Never replaces ASR text or audio. */
+    public String speakerText(String id) throws Exception {
+        synchronized (lock) {
+            loadMetadata(id, false);
+            return readSpeakerTextLocked(id);
+        }
+    }
+
+    private String readSpeakerTextLocked(String id) throws Exception {
+        try (Cursor cursor = db.rawQuery("SELECT envelope FROM main.speaker_labels WHERE session_id=?", new String[]{id})) {
+            if (!cursor.moveToFirst()) return null;
+            byte[] plain = decrypt(id, "speaker-labels", 0, cursor.getBlob(0), MAX_TEXT_BYTES);
+            try { return new String(plain, StandardCharsets.UTF_8); }
+            finally { Arrays.fill(plain, (byte) 0); }
+        }
+    }
+
+    public void saveSpeakerText(String id, String text) throws Exception {
+        if (text == null || text.trim().isEmpty()) throw new IllegalArgumentException("Enter a labeled transcript.");
+        byte[] plain = text.getBytes(StandardCharsets.UTF_8);
+        try {
+            if (plain.length > MAX_TEXT_BYTES) throw new IllegalArgumentException("Labeled transcript exceeds 1 MB.");
+            synchronized (lock) {
+                if (ACTIVE.equals(loadMetadata(id, false).status)) throw new IllegalStateException("Stop recording before labeling people.");
+                transaction(() -> {
+                    ContentValues values = new ContentValues();
+                    values.put("session_id", id);
+                    values.put("envelope", encrypt(id, "speaker-labels", 0, plain));
+                    if (db.insertWithOnConflict("speaker_labels", null, values, SQLiteDatabase.CONFLICT_REPLACE) == -1)
+                        throw new IOException("People-labeled copy could not be saved.");
+                });
+            }
+        } finally { Arrays.fill(plain, (byte) 0); }
+    }
+
+    public void exportLabeledText(String id, OutputStream out) throws Exception {
+        if (out == null) throw new IllegalArgumentException("Output is required.");
+        Metadata metadata = acquireReader(id);
+        try {
+            if (ACTIVE.equals(metadata.status)) throw new IllegalStateException("Stop recording before export.");
+            String labeled;
+            synchronized (lock) { labeled = readSpeakerTextLocked(id); }
+            if (labeled == null) { exportAutomaticSpeakers(id, out); return; }
+            byte[] plain = labeled.getBytes(StandardCharsets.UTF_8);
+            try { out.write(plain); } finally { Arrays.fill(plain, (byte) 0); }
+        } finally { releaseReader(id); }
+    }
+
+    /** Queue existing saved audio without replacing plain transcripts or a manual override. */
+    public void retrySpeakers(String id) throws Exception {
+        synchronized (lock) { transaction(() -> {
+            Metadata metadata = loadMetadata(id); requireRefinable(metadata); checkFreeSpace(65536);
+            speakers.enqueue(id, metadata.bytes);
+        }); }
+    }
+    public String speakerState(String id) throws Exception {
+        synchronized (lock) { loadMetadata(id, false); SpeakerStore.State s = speakers.load(id); return s == null ? "none" : s.status; }
+    }
+    public boolean hasLabeledText(String id) throws Exception {
+        synchronized (lock) { return readSpeakerTextLocked(id) != null || "complete".equals(speakerState(id)); }
+    }
+    List<SpeakerStore.State> pendingSpeakers() throws Exception { synchronized (lock) { return speakers.pending(); } }
+    SpeakerStore.State speakerJob(String id) throws Exception { synchronized (lock) { loadMetadata(id); return speakers.load(id); } }
+    void commitSpeakerTiming(String id, long before, long after, TimedTranscript timed) throws Exception {
+        synchronized (lock) { transaction(() -> { requireRefinable(loadMetadata(id)); checkFreeSpace(65536); speakers.timing(id, before, after, timed); }); }
+    }
+    TimedTranscript speakerTiming(String id, long before) throws Exception { synchronized (lock) { return speakers.timing(id, before); } }
+    void commitSpeakers(String id, long before, long after, SpeakerTranscript labels, byte[] checkpoint) throws Exception {
+        synchronized (lock) { transaction(() -> { requireRefinable(loadMetadata(id)); checkFreeSpace(65536); speakers.labels(id, before, after, labels, checkpoint); }); }
+    }
+    void completeSpeakers(String id) throws Exception { synchronized (lock) { transaction(() -> speakers.finish(id)); } }
+    void failSpeakers(String id) throws Exception { synchronized (lock) { transaction(() -> speakers.fail(id)); } }
+    SpeakerTranscript speakerChunk(String id, long index) throws Exception { synchronized (lock) { return speakers.labels(id, index); } }
+
+    /** Completed automatic output only; bounded ciphertext chunks, no whole-recording PCM/text copy. */
+    public void exportAutomaticSpeakers(String id, OutputStream out) throws Exception {
+        if (out == null) throw new IllegalArgumentException("Output is required.");
+        Metadata metadata = acquireReader(id);
+        try {
+            if (ACTIVE.equals(metadata.status)) throw new IllegalStateException("Stop recording before export.");
+            SpeakerStore.State state;
+            synchronized (lock) { state = speakers.load(id); }
+            if (state == null || !"complete".equals(state.status)) throw new IllegalStateException("Automatic speakers are not ready.");
+            long count = (state.totalBytes + SpeakerStore.WINDOW_BYTES - 1) / SpeakerStore.WINDOW_BYTES;
+            // Verify the complete immutable revision before emitting it, never fall back mid-export.
+            for (long i = 0; i < count; i++) { checkReadCancelled(); speakerChunk(id, i); }
+            for (long i = 0; i < count; i++) {
+                checkReadCancelled(); byte[] plain = speakerChunk(id, i).text.getBytes(StandardCharsets.UTF_8);
+                try { if (i > 0) out.write('\n'); out.write(plain); } finally { Arrays.fill(plain, (byte)0); }
+            }
+        } finally { releaseReader(id); }
+    }
+    /** UI preview only. Exports always stream the complete generated transcript. */
+    public String automaticSpeakerPreview(String id) throws Exception {
+        synchronized (lock) {
+            SpeakerStore.State s = speakers.load(id);
+            if (s == null || !"complete".equals(s.status)) return null;
+            StringBuilder value = new StringBuilder(); long count = (s.totalBytes + SpeakerStore.WINDOW_BYTES - 1) / SpeakerStore.WINDOW_BYTES;
+            for (long i = 0; i < count && value.length() < 12000; i++) { if (i > 0) value.append('\n'); value.append(speakers.labels(id, i).text); }
+            if (value.length() > 12000) { value.setLength(12000); value.append("\n[Preview shortened; export contains the complete labeled transcript.]"); }
+            return value.toString();
+        }
+    }
+
     public void exportText(String id, OutputStream out) throws Exception {
         if (out == null) throw new IllegalArgumentException("Output is required.");
         Metadata metadata = acquireReader(id);
@@ -733,6 +933,20 @@ public final class Recordings {
             consumer.accept(pcm);
         }
         if (bytes != metadata.bytes) throw new CorruptRecordingException("audio length");
+    }
+
+    interface ReaderAction { void run() throws Exception; }
+
+    /** Keep deletion excluded while a saved recording's derived export is consumed.
+     * Authenticate the source metadata, but do not reread mutable transcript/audio payloads.
+     * The action runs outside the store lock and the lease is released on every outcome.
+     */
+    void withSavedReader(String id, ReaderAction action) throws Exception {
+        Metadata metadata = acquireReader(id);
+        try {
+            if (ACTIVE.equals(metadata.status)) throw new IllegalStateException("Stop recording before export.");
+            action.run();
+        } finally { releaseReader(id); }
     }
 
     private Metadata acquireReader(String id) throws Exception {
@@ -1144,10 +1358,13 @@ public final class Recordings {
             metadata.textCount = object.getLong("textCount");
             metadata.autoRefine = optionalBoolean(object, "autoRefine");
             metadata.refinementQueued = optionalBoolean(object, "refinementQueued");
+            metadata.omiImportPending = optionalBoolean(object, "omiImportPending");
             if (metadata.bytes < 0 || metadata.bytes > MAX_AUDIO_BYTES
                     || (metadata.bytes & 1) != 0 || metadata.audioCount < 0
                     || metadata.textCount < 0 || metadata.title.length() > 256
                     || metadata.status.isEmpty() || metadata.status.length() > 256
+                    || (metadata.omiImportPending && (metadata.autoRefine || metadata.refinementQueued
+                        || !id.matches("omi-import-v1-[0-9a-f]{64}")))
                     || (metadata.refinementQueued && (ACTIVE.equals(metadata.status) || metadata.bytes == 0))) {
                 throw new IllegalArgumentException();
             }
@@ -1176,6 +1393,7 @@ public final class Recordings {
                 .put("createdAt", metadata.createdAt).put("bytes", metadata.bytes)
                 .put("audioCount", metadata.audioCount).put("textCount", metadata.textCount)
                 .put("autoRefine", metadata.autoRefine).put("refinementQueued", metadata.refinementQueued);
+        if (metadata.omiImportPending) object.put("omiImportPending", true);
         ContentValues values = new ContentValues();
         values.put("envelope", encrypt(metadata.id, "meta", 0,
                 object.toString().getBytes(StandardCharsets.UTF_8)));
@@ -1411,7 +1629,7 @@ public final class Recordings {
     private static final class Metadata {
         String id, title, status;
         long createdAt, bytes, audioCount, textCount;
-        boolean autoRefine, refinementQueued;
+        boolean autoRefine, refinementQueued, omiImportPending;
     }
 
     private static final class RefinementMetadata {
@@ -1420,7 +1638,7 @@ public final class Recordings {
     }
 
     private static final class StoreDatabase extends SQLiteOpenHelper {
-        StoreDatabase(Context context, String name) { super(context, name, null, 3); }
+        StoreDatabase(Context context, String name) { super(context, name, null, 5); }
         @Override public void onConfigure(SQLiteDatabase database) {
             database.setForeignKeyConstraintsEnabled(true);
             database.execSQL("PRAGMA synchronous=FULL");
@@ -1442,15 +1660,23 @@ public final class Recordings {
             database.execSQL("CREATE TABLE nonces(nonce BLOB PRIMARY KEY NOT NULL)");
             createRefinementTables(database);
             createShapeIndex(database);
+            createSpeakerLabels(database);
+            SpeakerStore.create(database);
         }
         @Override public void onUpgrade(SQLiteDatabase database, int oldVersion, int newVersion) {
-            if ((oldVersion != 1 && oldVersion != 2) || newVersion != 3) {
+            if (oldVersion < 1 || oldVersion > 4 || newVersion != 5) {
                 throw new IllegalStateException("Unsupported recording store version; data kept.");
             }
             if (oldVersion == 1) createRefinementTables(database);
             // SQLiteOpenHelper commits this additive upgrade atomically. No encrypted
             // rows, nonce reservations, manifests or refinement checkpoints are rewritten.
-            createShapeIndex(database);
+            if (oldVersion < 3) createShapeIndex(database);
+            if (oldVersion < 4) createSpeakerLabels(database);
+            SpeakerStore.create(database);
+        }
+        private static void createSpeakerLabels(SQLiteDatabase database) {
+            database.execSQL("CREATE TABLE speaker_labels(session_id TEXT PRIMARY KEY NOT NULL "
+                    + "REFERENCES sessions(id) ON DELETE CASCADE,envelope BLOB NOT NULL)");
         }
         private static void createShapeIndex(SQLiteDatabase database) {
             // verifyShape still checks every historical chunk against its authenticated

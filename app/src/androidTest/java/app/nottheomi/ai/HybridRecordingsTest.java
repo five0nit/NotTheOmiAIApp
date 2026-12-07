@@ -605,7 +605,7 @@ public final class HybridRecordingsTest extends AndroidTestCase {
         List<String> originals = originalRows();
         long nonces = count("nonces");
         store = new Recordings(getContext(), databaseName, alias);
-        try (SQLiteDatabase database = raw()) { assertEquals(3, database.getVersion()); }
+        try (SQLiteDatabase database = raw()) { assertEquals(4, database.getVersion()); }
         assertEquals(originals, originalRows());
         assertEquals(nonces, count("nonces"));
         assertEquals(0L, count("refinements"));
@@ -644,10 +644,11 @@ public final class HybridRecordingsTest extends AndroidTestCase {
         store.closeForTest(); store = null;
         try (SQLiteDatabase database = raw()) {
             database.execSQL("DROP INDEX chunks_shape");
+            database.execSQL("DROP TABLE speaker_labels");
             database.setVersion(2);
         }
         store = new Recordings(getContext(), databaseName, alias);
-        try (SQLiteDatabase database = raw()) { assertEquals(3, database.getVersion()); }
+        try (SQLiteDatabase database = raw()) { assertEquals(4, database.getVersion()); }
         assertEquals(before, allStoredRows());
         assertBytes(pcm(640), readAudio(saved));
         assertBytes(pcm(320), readAudio(active));
@@ -668,6 +669,7 @@ public final class HybridRecordingsTest extends AndroidTestCase {
         try (SQLiteDatabase database = raw()) {
             database.execSQL("DROP INDEX chunks_shape");
             database.execSQL("CREATE INDEX chunks_shape ON chunks(kind)");
+            database.execSQL("DROP TABLE speaker_labels");
             database.setVersion(2);
         }
         expect(SQLException.class, () -> new Recordings(getContext(), databaseName, alias));
@@ -679,6 +681,63 @@ public final class HybridRecordingsTest extends AndroidTestCase {
         store = new Recordings(getContext(), databaseName, alias);
         assertEquals(before, allStoredRows());
         assertEquals(640L, store.totalBytes());
+    }
+
+    public void testPeopleLabelsAreEncryptedIndependentDurableAndCascadeDeleted() throws Exception {
+        String id = saved(640, DRAFT);
+        List<String> original = originalRows();
+        String labels = "Mike: Synthetic café\nGuest: 東京 🧪";
+        assertNull(store.speakerText(id));
+        expect(IllegalStateException.class, () -> store.exportLabeledText(id, new ByteArrayOutputStream()));
+        store.saveSpeakerText(id, labels);
+        assertEquals(labels, store.speakerText(id));
+        assertEquals(DRAFT, store.find(id).text);
+        assertEquals(original, originalRows());
+        try (SQLiteDatabase database = raw(); Cursor cursor = database.rawQuery("SELECT envelope FROM speaker_labels WHERE session_id=?", new String[]{id})) {
+            assertTrue(cursor.moveToFirst());
+            assertFalse(new String(cursor.getBlob(0), StandardCharsets.UTF_8).contains("Mike:"));
+        }
+        reopen();
+        assertEquals(labels, store.speakerText(id));
+        store.commitRefinementBatch(id, 0, 640, "Synthetic new Whisper result");
+        store.completeRefinement(id);
+        assertEquals(labels, store.speakerText(id));
+        ByteArrayOutputStream out = new ByteArrayOutputStream();store.exportLabeledText(id, out);
+        assertEquals(labels, out.toString("UTF-8"));
+        store.saveSpeakerText(id, "Mike: Replacement");
+        assertEquals("Mike: Replacement", store.speakerText(id));
+        assertEquals(original, originalRows());
+        store.delete(id);assertEquals(0L, count("speaker_labels"));
+    }
+
+    public void testPeopleLabelsRejectActiveBlankAndTamperedCopiesWithoutLosingOriginal() throws Exception {
+        String active = store.create().id;
+        expect(IllegalStateException.class, () -> store.saveSpeakerText(active, "Mike: Test"));
+        store.finish(active, "saved");
+        expect(IllegalArgumentException.class, () -> store.saveSpeakerText(active, "  "));
+        store.saveSpeakerText(active, "Mike: Test");
+        sql("UPDATE speaker_labels SET envelope=zeroblob(length(envelope))");
+        expect(Recordings.CorruptRecordingException.class, () -> store.speakerText(active));
+        assertNotNull(store.find(active));
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        expect(Recordings.CorruptRecordingException.class, () -> store.exportLabeledText(active, out));
+        assertEquals(0, out.size());store.delete(active);
+    }
+
+    public void testV3PeopleLabelsMigrationPreservesOriginalsAndCheckpoints() throws Exception {
+        String id = saved(640, DRAFT);
+        store.commitRefinementBatch(id, 0, 320, "Checkpoint retained");
+        List<String> before = allStoredRows(), originals = originalRows();
+        store.closeForTest();store = null;
+        try (SQLiteDatabase database = raw()) {
+            database.execSQL("DROP TABLE speaker_labels");database.setVersion(3);
+        }
+        store = new Recordings(getContext(), databaseName, alias);
+        assertEquals(before, allStoredRows());
+        try (SQLiteDatabase database = raw()) { assertEquals(4, database.getVersion()); }
+        assertNull(store.speakerText(id));
+        store.saveSpeakerText(id, "Mike: Migrated copy");
+        assertEquals(originals, originalRows());assertJob(id, "pending", 320, 640);
     }
 
     private List<String> allStoredRows() {

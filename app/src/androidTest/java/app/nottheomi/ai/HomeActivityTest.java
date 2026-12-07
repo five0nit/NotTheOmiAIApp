@@ -24,7 +24,7 @@ public final class HomeActivityTest extends ActivityInstrumentationTestCase2<Mai
         assertTrue("Synthetic emulator only", "ranchu".equals(Build.HARDWARE)||"goldfish".equals(Build.HARDWARE));
         assertFalse(CaptureService.active);assertFalse(OmiCaptureService.active);
         OmiSettingsActivity.preferences(getInstrumentation().getTargetContext()).edit().clear().putString("source","omi").commit();
-        OmiCaptureService.controlsActive=false;OmiCaptureService.controlsState="Disconnected";
+        OmiCaptureService.controlsActive=false;OmiCaptureService.controlsState="Disconnected";OmiCaptureService.battery=-1;OmiCaptureService.batteryUpdatedAt=android.os.SystemClock.elapsedRealtime();
         OmiCaptureService.display.reset(null);CaptureService.display.reset(null);
         recordings=Recordings.get(getInstrumentation().getTargetContext());
         activity=getActivity();
@@ -34,10 +34,12 @@ public final class HomeActivityTest extends ActivityInstrumentationTestCase2<Mai
     }
 
     @Override protected void tearDown() throws Exception {
-        OmiCaptureService.active=false;OmiCaptureService.controlsActive=false;OmiCaptureService.controlsState="Disconnected";OmiCaptureService.startedAt=0;OmiCaptureService.sessionId=null;OmiCaptureService.state="Stopped";
+        OmiCaptureService.active=false;OmiCaptureService.controlsActive=false;OmiCaptureService.controlsState="Disconnected";OmiCaptureService.startedAt=0;OmiCaptureService.sessionId=null;OmiCaptureService.state="Stopped";OmiCaptureService.battery=-1;
         OmiCaptureService.display.reset(null);CaptureService.display.reset(null);
-        if(savedId!=null){recordings.finish(savedId,"saved");recordings.delete(savedId);}
+        java.util.concurrent.ExecutorService reader=(java.util.concurrent.ExecutorService)field("io");
         super.tearDown();
+        assertTrue("Activity reads must finish before deleting the fixture",reader.awaitTermination(5,java.util.concurrent.TimeUnit.SECONDS));
+        if(savedId!=null){recordings.finish(savedId,"saved");recordings.delete(savedId);}
     }
 
     private Object field(String name) throws Exception {Field f=MainActivity.class.getDeclaredField(name);f.setAccessible(true);return f.get(activity);}
@@ -49,8 +51,9 @@ public final class HomeActivityTest extends ActivityInstrumentationTestCase2<Mai
     private String text(String name) throws Exception {return ((TextView)field(name)).getText().toString();}
 
     public void testHomeHasConnectAndTranscriptSectionsWithoutStartingCapture() throws Exception {
-        call("refreshCapture");assertEquals("Connect Omi",text("recordButton"));
-        assertTrue(text("preview").contains("Connect your Omi"));assertTrue(text("finalText").contains("Finished phrases"));
+        call("refreshCapture");assertEquals("●  Start recording",text("recordButton"));
+        assertTrue(text("preview").contains("Connect for battery without recording"));
+        assertEquals(android.view.View.VISIBLE,((Button)field("standbyButton")).getVisibility());assertTrue(text("finalText").contains("Finished phrases"));
         assertNotNull(field("historyRows"));assertFalse(CaptureService.active);assertFalse(OmiCaptureService.active);
         assertEquals(0,activity.getWindow().getAttributes().flags&android.view.WindowManager.LayoutParams.FLAG_SECURE);
         getInstrumentation().waitForIdleSync();
@@ -59,6 +62,26 @@ public final class HomeActivityTest extends ActivityInstrumentationTestCase2<Mai
         try(java.io.FileOutputStream out=new java.io.FileOutputStream(new java.io.File(activity.getExternalFilesDir(null),"home-system-screenshot.png"))){
             assertTrue(screenshot.compress(android.graphics.Bitmap.CompressFormat.PNG,100,out));
         } finally {screenshot.recycle();}
+    }
+
+    public void testSavedDetailOffersPeopleEmailAndPendingWhisperRetry() throws Exception {
+        savedId=recordings.create().id;
+        recordings.appendAudio(savedId,new byte[640],640);
+        recordings.appendText(savedId,"Synthetic two-person transcript.");
+        recordings.finish(savedId,"saved");
+        Method detail=MainActivity.class.getDeclaredMethod("detail",String.class);detail.setAccessible(true);
+        getInstrumentation().runOnMainSync(()->{try{detail.invoke(activity,savedId);}catch(Exception e){throw new AssertionError(e);}});
+        long deadline=android.os.SystemClock.elapsedRealtime()+5000;
+        while(android.os.SystemClock.elapsedRealtime()<deadline){
+            final boolean[] shown={false};
+            getInstrumentation().runOnMainSync(()->{try{
+                android.view.View content=(android.view.View)field("content");
+                shown[0]=contains(content,"Email transcript")&&contains(content,"Manual people labels")&&contains(content,"Export people-labeled text")
+                    &&field("detailRetry")!=null&&((Button)field("detailRetry")).getVisibility()==android.view.View.VISIBLE;
+            }catch(Exception e){throw new AssertionError(e);}});
+            if(shown[0])return;Thread.sleep(50);
+        }
+        fail("Saved detail missing people/email controls or pending retry");
     }
 
     public void testLivePartialAndPersistedFinalRemainSeparate() throws Exception {
@@ -78,7 +101,7 @@ public final class HomeActivityTest extends ActivityInstrumentationTestCase2<Mai
         OmiCaptureService.display.reset("synthetic-stop");OmiCaptureService.display.finalized("Synthetic retained final.");
         OmiCaptureService.active=true;call("refreshCapture");
         OmiCaptureService.active=false;OmiCaptureService.display.partial("");call("refreshCapture");
-        assertEquals("Connect Omi",text("recordButton"));assertTrue(text("finalText").contains("Synthetic retained final."));
+        assertEquals("●  Start recording",text("recordButton"));assertTrue(text("finalText").contains("Synthetic retained final."));
         assertTrue(text("finalHint").contains("Last session"));
     }
 
@@ -96,7 +119,8 @@ public final class HomeActivityTest extends ActivityInstrumentationTestCase2<Mai
         assertEquals("●  Start recording",text("recordButton"));
         assertEquals("Disconnect Omi",text("disconnectButton"));
         assertEquals(android.view.View.VISIBLE,((Button)field("disconnectButton")).getVisibility());
-        assertEquals("00:00",text("timer"));assertTrue(text("preview").contains("No audio saved"));
+        assertEquals("00:00",text("timer"));assertTrue(text("preview").contains("Connecting for battery. No audio saved."));
+        assertEquals(android.view.View.GONE,((Button)field("standbyButton")).getVisibility());
         assertTrue(text("stateLabel").contains("buttons connected"));
         assertFalse(CaptureService.active);assertFalse(OmiCaptureService.active);
         assertEquals(before,recordings.recent(100).size());
@@ -148,6 +172,93 @@ public final class HomeActivityTest extends ActivityInstrumentationTestCase2<Mai
             if(shown[0])return;Thread.sleep(50);
         }
         fail("Saved detail did not return to the top");
+    }
+
+    public void testBatteryHeaderShowsStandbyAndZeroWithoutRecording() throws Exception {
+        int before=recordings.recent(100).size();
+        call("refreshCapture");assertTrue(text("batteryButton").contains("Not connected"));
+        OmiCaptureService.controlsActive=true;
+        OmiCaptureService.batteryUpdatedAt=android.os.SystemClock.elapsedRealtime();
+        for(int percent:new int[]{87,0,100}){
+            OmiCaptureService.battery=percent;call("refreshCapture");
+            assertTrue(text("batteryButton").contains("Omi battery · —"));
+            assertTrue(text("batteryButton").contains("Battery "+percent+"% · stale"));
+            assertEquals("00:00",text("timer"));assertFalse(OmiCaptureService.active);assertFalse(CaptureService.active);
+        }
+        assertEquals(before,recordings.recent(100).size());
+        saveBatteryScreenshot("battery-standby.png");
+    }
+
+    public void testBatteryHeaderDropsStaleOrInvalidValues() throws Exception {
+        OmiCaptureService.batteryUpdatedAt=android.os.SystemClock.elapsedRealtime();
+        OmiCaptureService.controlsActive=true;OmiCaptureService.battery=61;call("refreshCapture");
+        assertTrue(text("batteryButton").contains("61% · stale"));
+        for(int percent:new int[]{-1,101}){
+            OmiCaptureService.battery=percent;call("refreshCapture");
+            assertTrue(text("batteryButton").contains("Unavailable"));assertFalse(text("batteryButton").contains("%"));
+        }
+        OmiCaptureService.battery=61;OmiCaptureService.controlsActive=false;call("refreshCapture");
+        assertTrue(text("batteryButton").contains("Not connected"));assertFalse(text("batteryButton").contains("61%"));
+    }
+
+    public void testBatteryHeaderIgnoresRecordingSourceAndSurvivesStop() throws Exception {
+        OmiSettingsActivity.preferences(activity).edit().putString("source","phone").commit();
+        OmiCaptureService.controlsActive=true;OmiCaptureService.battery=42;call("refreshCapture");
+        assertEquals("PHONE MICROPHONE",text("connectionLabel"));assertTrue(text("batteryButton").contains("42%"));
+        OmiCaptureService.controlsActive=false;OmiCaptureService.active=true;call("refreshCapture");
+        assertTrue(text("batteryButton").contains("42%"));
+        OmiCaptureService.active=false;OmiCaptureService.controlsActive=true;call("refreshCapture");
+        assertTrue(text("batteryButton").contains("42%"));assertFalse(OmiCaptureService.active);
+    }
+
+    public void testBatteryHeaderStaysPinnedAndUpdatesInLibraryAndDetail() throws Exception {
+        OmiCaptureService.controlsActive=true;OmiCaptureService.battery=73;call("refreshCapture");
+        android.view.View battery=(android.view.View)field("batteryButton");
+        assertSame(field("page"),battery.getParent());
+        int[] before=new int[2],after=new int[2];
+        getInstrumentation().runOnMainSync(()->{
+            battery.getLocationOnScreen(before);
+            try{((android.widget.ScrollView)((android.view.View)field("content")).getParent()).scrollTo(0,500);}
+            catch(Exception e){throw new AssertionError(e);}
+            battery.getLocationOnScreen(after);
+        });
+        assertEquals(before[1],after[1]);assertTrue(battery.isShown());
+        saveBatteryScreenshot("battery-scrolled.png");
+        Field library=MainActivity.class.getDeclaredField("library");library.setAccessible(true);
+        getInstrumentation().runOnMainSync(()->{try{library.setBoolean(activity,true);}catch(Exception e){throw new AssertionError(e);}});
+        call("draw");OmiCaptureService.battery=72;call("refreshCapture");assertTrue(text("batteryButton").contains("72%"));
+        saveBatteryScreenshot("battery-library.png");
+        savedId=recordings.create().id;recordings.appendText(savedId,"Synthetic battery detail.");recordings.finish(savedId,"saved");
+        Method detail=MainActivity.class.getDeclaredMethod("detail",String.class);detail.setAccessible(true);
+        getInstrumentation().runOnMainSync(()->{try{detail.invoke(activity,savedId);}catch(Exception e){throw new AssertionError(e);}});
+        long deadline=android.os.SystemClock.uptimeMillis()+5000;
+        while(field("detailTranscript")==null&&android.os.SystemClock.uptimeMillis()<deadline){getInstrumentation().waitForIdleSync();Thread.sleep(25);}
+        assertNotNull(field("detailTranscript"));
+        OmiCaptureService.battery=71;call("refreshCapture");assertTrue(text("batteryButton").contains("71%"));
+        assertSame(field("page"),((android.view.View)field("batteryButton")).getParent());
+        saveBatteryScreenshot("battery-detail.png");
+    }
+
+    public void testBatteryHeaderOpensSettingsWithoutAutoConnect() throws Exception {
+        android.app.Instrumentation.ActivityMonitor monitor=getInstrumentation().addMonitor(OmiSettingsActivity.class.getName(),null,false);
+        Activity opened=null;
+        try{
+            getInstrumentation().runOnMainSync(()->{try{((Button)field("batteryButton")).performClick();}catch(Exception e){throw new AssertionError(e);}});
+            opened=getInstrumentation().waitForMonitorWithTimeout(monitor,5000);assertNotNull(opened);
+            assertFalse(opened.getIntent().getBooleanExtra(OmiSettingsActivity.CONNECT_AFTER_SELECTION,false));
+            assertFalse(CaptureService.active);assertFalse(OmiCaptureService.active);assertFalse(OmiCaptureService.controlsActive);
+        }finally{
+            if(opened!=null){Activity target=opened;getInstrumentation().runOnMainSync(target::finish);}
+            getInstrumentation().removeMonitor(monitor);
+        }
+    }
+
+    private void saveBatteryScreenshot(String name) throws Exception {
+        getInstrumentation().waitForIdleSync();
+        android.graphics.Bitmap image=getInstrumentation().getUiAutomation().takeScreenshot();assertNotNull(image);
+        try(java.io.FileOutputStream out=new java.io.FileOutputStream(new java.io.File(activity.getExternalFilesDir(null),name))){
+            assertTrue(image.compress(android.graphics.Bitmap.CompressFormat.PNG,100,out));
+        }finally{image.recycle();}
     }
 
     private static boolean contains(android.view.View view,String expected){

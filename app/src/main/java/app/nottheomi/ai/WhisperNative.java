@@ -22,6 +22,16 @@ public final class WhisperNative {
     public static native String transcribe(long handle, short[] pcm, int threads) throws IOException;
 
     /**
+     * Same input, cancellation, ownership and wiping contract as transcribe().
+     * Returns genuine Whisper-aligned word/small-phrase timestamps (10ms native
+     * resolution) local to this input window. Endpoints are clipped to the real
+     * input duration, excluding any padding used for a sub-second inference.
+     * Empty/silent/cancelled input returns an empty transcript, not null.
+     * Timings are model estimates, not a guarantee of sample-exact alignment.
+     */
+    public static native TimedTranscript transcribeTimed(long handle, short[] pcm, int threads) throws IOException;
+
+    /**
      * Cross-thread safe, non-blocking with respect to inference. Cancellation is
      * sticky: discard/close this handle and open a new one to resume. Unknown or
      * already-closed handles are harmless. Model loading itself is synchronous.

@@ -7,6 +7,7 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.bluetooth.BluetoothAdapter;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -27,7 +28,8 @@ import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
-/** Explicit service-owned BLE capture. No microphone, cloud, or automatic service restart.
+/** Explicit service-owned BLE capture. No microphone, cloud, or automatic capture restart.
+ * Opted-in process restoration is restricted to a separately armed standby session.
  * Recoverable gaps stay inside the user's active session; Stop always cancels retry.
  * BLE callbacks only enqueue bounded PCM/control events. Audio is durably encrypted
  * before it enters the independent, bounded offline recognizer queue.
@@ -36,6 +38,7 @@ public final class OmiCaptureService extends Service {
     public static final String ACTION_START = "app.nottheomi.ai.OMI_START";
     public static final String ACTION_STOP = "app.nottheomi.ai.OMI_STOP";
     public static final String ACTION_CONTROLS = "app.nottheomi.ai.OMI_CONTROLS";
+    public static final String ACTION_RESTORE_CONTROLS = "app.nottheomi.ai.OMI_RESTORE_CONTROLS";
     public static final String ACTION_DISCONNECT = "app.nottheomi.ai.OMI_DISCONNECT";
     public static volatile boolean active;
     public static volatile boolean controlsActive;
@@ -46,6 +49,10 @@ public final class OmiCaptureService extends Service {
     public static volatile long startedAt;
     public static volatile float level;
     public static volatile int battery = -1;
+    /** Monotonic receipt time for a verified BAS value, never a wall-clock estimate. */
+    public static volatile long batteryUpdatedAt = -1;
+    public static final long BATTERY_STALE_MS = 120000L;
+    private static long batteryConnectionGeneration = -1;
     public static volatile OmiBle.LedState ledState = unknownLed();
     public static volatile String notificationPulseStatus = "Connect your Omi before testing notification vibrations";
 
@@ -91,6 +98,8 @@ public final class OmiCaptureService extends Service {
     private CountDownLatch transportThreadKnown;
     private boolean connectEnqueued;
     private boolean foreground;
+    private boolean creationFailed, destroyed;
+    private Intent deferredControlsRestore;
     private String lastNotificationState;
     private String selectedAddress;
     private boolean switching, disconnectRequested, returnToControls;
@@ -98,22 +107,42 @@ public final class OmiCaptureService extends Service {
     private Thread worker;
     private OmiBle ble;
     private OmiPcmQueue incoming;
+    private CallVibrations callVibrations;
+    private long callConnectionGeneration;
 
     @Override public void onCreate() {
         super.onCreate();
-        NotificationChannel channel = new NotificationChannel(CHANNEL,
-                "Omi wearable recording", NotificationManager.IMPORTANCE_LOW);
-        channel.setDescription("Explicit wearable recording, encrypted and kept on this phone");
-        channel.setSound(null, null);
-        channel.enableVibration(false);
-        channel.setLockscreenVisibility(Notification.VISIBILITY_SECRET);
-        getSystemService(NotificationManager.class).createNotificationChannel(channel);
+        try {
+            NotificationChannel channel = new NotificationChannel(CHANNEL,
+                    "Omi wearable recording", NotificationManager.IMPORTANCE_LOW);
+            channel.setDescription("Explicit wearable recording, encrypted and kept on this phone");
+            channel.setSound(null, null);
+            channel.enableVibration(false);
+            channel.setLockscreenVisibility(Notification.VISIBILITY_SECRET);
+            getSystemService(NotificationManager.class).createNotificationChannel(channel);
+        } catch (RuntimeException failure) {
+            creationFailed = true;
+        }
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         synchronized (LIFECYCLE) {
+            if (owner != null && owner != this) {
+                // Android may recreate this Service before the destroyed owner's
+                // BLE/native drain exits. Resolve this instance's FGS obligation
+                // now; never steal its worker or leave an unpromoted service alive.
+                if (ACTION_DISCONNECT.equals(action)) {
+                    OmiControlsPersistence.disarm(this); owner.disconnect();
+                } else if (ACTION_STOP.equals(action)) owner.stopCapture(null, null);
+                else if (owner.destroyed && (intent == null || ACTION_RESTORE_CONTROLS.equals(action))) {
+                    Intent restore = intent == null ? OmiControlsPersistence.restoreIntent(this) : intent;
+                    if (OmiControlsPersistence.accepts(this, restore)) owner.deferredControlsRestore = restore;
+                }
+                stopSelf(startId); return START_NOT_STICKY;
+            }
             if (ACTION_DISCONNECT.equals(action)) {
+                OmiControlsPersistence.disarm(this);
                 if (owner != null) owner.disconnect();
                 else stopSelf(startId);
                 return START_NOT_STICKY;
@@ -121,16 +150,50 @@ public final class OmiCaptureService extends Service {
             if (ACTION_STOP.equals(action)) {
                 if (owner != null) owner.stopCapture(null, null);
                 else stopSelf(startId);
-                return START_NOT_STICKY;
+                return restartPolicy();
+            }
+            if (intent == null || ACTION_RESTORE_CONTROLS.equals(action)) {
+                // A restore is never a mode transition. In particular, leave a
+                // recording, its draining archive and pending user start intact.
+                if (owner != null) return restartPolicy();
+                Intent restore = intent == null ? OmiControlsPersistence.restoreIntent(this) : intent;
+                if (!OmiControlsPersistence.accepts(this, restore)) {
+                    stopSelf(startId); return START_NOT_STICKY;
+                }
+                // Check again under the persistence monitor through admission;
+                // selection/consent revocation cannot race the first BLE enqueue.
+                synchronized (OmiControlsPersistence.class) {
+                    if (!OmiControlsPersistence.accepts(this, restore)) {
+                        stopSelf(startId); return START_NOT_STICKY;
+                    }
+                    return startSession(ACTION_CONTROLS, restore.getStringExtra("address"));
+                }
             }
             if (!ACTION_START.equals(action) && !ACTION_CONTROLS.equals(action)) {
                 if (owner == null) stopSelf(startId);
-                return START_NOT_STICKY;
+                return restartPolicy();
             }
-            if (active || switching) return START_NOT_STICKY;
+            if (active || switching) return restartPolicy();
+            if (ACTION_START.equals(action) && OmiStorageSession.busy()) {
+                state = "Finish or cancel the stored-audio import before recording";
+                if (owner == null) stopSelf(startId);
+                return restartPolicy();
+            }
+            if (ACTION_CONTROLS.equals(action)) {
+                String selected = getSharedPreferences("omi", MODE_PRIVATE).getString("address", "");
+                String requested = intent.getStringExtra("address");
+                if (requested == null) requested = selected;
+                if (!BluetoothAdapter.checkBluetoothAddress(requested) || !requested.equals(selected)
+                        || (controlsActive && !requested.equals(selectedAddress))) {
+                    OmiControlsPersistence.disarm(this);
+                    if (owner == null) return reject("Select a valid Omi device first — nothing recorded");
+                    return restartPolicy();
+                }
+                if (OmiControlsPersistence.isEnabled(this)) OmiControlsPersistence.arm(this, requested);
+            }
             if (controlsActive) {
                 if (ACTION_START.equals(action)) closeControls(true);
-                return START_NOT_STICKY;
+                return restartPolicy();
             }
             return startSession(action, intent.getStringExtra("address"));
         }
@@ -138,6 +201,19 @@ public final class OmiCaptureService extends Service {
 
     /** Called under LIFECYCLE, including internal transitions without Android start IDs. */
     private int startSession(String action, String address) {
+        try { return startSessionChecked(action, address); }
+        catch (RuntimeException | LinkageError failure) {
+            OmiControlsPersistence.disarm(this);
+            state = "Omi service unavailable — open the app to reconnect";
+            if (owner == this) disconnect(); else stopSelf();
+            return START_NOT_STICKY;
+        }
+    }
+
+    private int startSessionChecked(String action, String address) {
+        if (creationFailed || destroyed) return reject("Omi service unavailable — open the app to reconnect");
+        if (ACTION_START.equals(action) && OmiStorageSession.busy())
+            return reject("Finish or cancel the stored-audio import before recording");
         if (CaptureService.active && ACTION_START.equals(action)) return reject("Stop the phone microphone recording first");
         if (!hasBluetoothPermissions()) return reject("Bluetooth permissions are required — nothing recorded");
         if (!notificationsVisible()) return reject("Enable recording notifications before starting — nothing recorded");
@@ -148,7 +224,7 @@ public final class OmiCaptureService extends Service {
         owner = this;
         if (ACTION_CONTROLS.equals(action)) {
             startControls();
-            return START_NOT_STICKY;
+            return restartPolicy();
         }
         active = true;
         RefinementJobService.pauseForCapture();
@@ -161,7 +237,7 @@ public final class OmiCaptureService extends Service {
         connectEnqueued = false;
         sessionId = null; startedAt = 0; level = 0; partial = "";
         display.reset(null);
-        battery = -1; ledState = unknownLed(); lastButton = "No press received";
+        clearBattery(); ledState = unknownLed(); lastButton = "No press received";
         transport = "Disconnected";
         incoming = new OmiPcmQueue();
         appendRecentMs = appendMaxMs = -1;
@@ -177,11 +253,19 @@ public final class OmiCaptureService extends Service {
             setConsumerPhase(PHASE_DONE);
             endForeground(); stopSelf(); worker = null; owner = null; active = false;
             RefinementJobService.schedule(this);
+            OmiControlsPersistence.disarm(this);
         }
-        return START_NOT_STICKY;
+        return restartPolicy();
+    }
+
+    /** Sticky means standby-only recovery, including after an interrupted capture. */
+    private int restartPolicy() {
+        return owner != null && !owner.disconnectRequested && !owner.destroyed
+                && OmiControlsPersistence.shouldRestore(this) ? START_STICKY : START_NOT_STICKY;
     }
 
     private int reject(String reason) {
+        OmiControlsPersistence.disarm(this);
         state = "Stopped — " + reason;
         finishDisconnected();
         return START_NOT_STICKY;
@@ -218,19 +302,27 @@ public final class OmiCaptureService extends Service {
     /** No archive, recognizer, PCM queue or capture wake lock exists in standby. */
     private void startControls() {
         controlsActive = true; cancelled = true;
+        clearBattery();
         incoming = null; startedAt = 0; level = 0;
-        controlsState = "Connecting buttons — no audio recorded";
+        controlsState = "Connecting for battery — no audio recorded";
         try {
             ensureForeground();
             ble = new OmiBle(this, listener(++transportEpoch, true));
+            OmiStorageSession.attach(this, ble);
             ble.connectControls(selectedAddress);
         } catch (RuntimeException | LinkageError failure) {
-            controlsState = "Button connection unavailable";
-            disconnect();
+            controlsState = "Battery and controls connection unavailable";
+            OmiControlsPersistence.disarm(this);
+            if (!foreground && ble == null) {
+                // Foreground promotion failed: cancel the start synchronously,
+                // not after an unrelated BLE-close thread/main-queue handoff.
+                disconnectRequested = true; finishDisconnected();
+            } else disconnect();
         }
     }
 
     private void disconnect() {
+        cancelCallVibrations();
         disconnectRequested = true; returnToControls = false;
         if (active) stopCapture(null, null);
         else if (controlsActive) closeControls(false);
@@ -240,7 +332,14 @@ public final class OmiCaptureService extends Service {
     /** A native close callback precedes worker exit. Join off-main before reuse. */
     private void closeControls(boolean startRecording) {
         if (!controlsActive || switching) return;
+        if (startRecording && OmiStorageSession.busy()) {
+            lastButton = "Finish or cancel the stored-audio import before recording";
+            return;
+        }
+        OmiStorageSession.detach(ble);
+        cancelCallVibrations();
         controlsActive = false;
+        clearBattery();
         controlsState = startRecording ? "Preparing recording…" : "Disconnecting…";
         switching = true;
         long epoch = ++transportEpoch;
@@ -270,14 +369,67 @@ public final class OmiCaptureService extends Service {
     }
 
     private void finishDisconnected() {
+        cancelCallVibrations();
+        OmiStorageSession.detach(ble);
         controlsActive = false; controlsState = "Disconnected";
-        transport = "Disconnected"; battery = -1; ledState = unknownLed();
+        transport = "Disconnected"; clearBattery(); ledState = unknownLed();
         ble = null; owner = null;
         endForeground(); stopSelf();
+        final Intent restore = deferredControlsRestore;
+        deferredControlsRestore = null;
+        if (restore != null) main.post(() -> {
+            synchronized (LIFECYCLE) {
+                // One deferred delivery, not a timer/retry loop. Disconnect,
+                // selection/consent changes and a newer owner cancel it again.
+                if (owner != null || !OmiControlsPersistence.accepts(this, restore)) return;
+                Context app = getApplicationContext();
+                try {
+                    if (app.startForegroundService(restore) == null) OmiControlsPersistence.disarm(app);
+                } catch (RuntimeException failure) { OmiControlsPersistence.disarm(app); }
+            }
+        });
     }
 
     private static OmiBle.LedState unknownLed() {
         return new OmiBle.LedState(false, false, -1, "LED brightness unknown; start an explicit Omi recording to read it");
+    }
+
+    /** Call only under LIFECYCLE, so value and receipt time change together. */
+    private static void clearBattery() {
+        battery = -1; batteryUpdatedAt = -1; batteryConnectionGeneration = -1;
+    }
+
+    /** Unlike controlsActive, this excludes connecting/retrying/disconnected links. */
+    public static boolean controlsConnected() {
+        synchronized (LIFECYCLE) {
+            return controlsActive && owner != null && owner.ble != null && owner.ble.controlsConnected();
+        }
+    }
+
+    public static long batteryAgeMs() {
+        synchronized (LIFECYCLE) {
+            return batteryUpdatedAt < 0 ? -1 : Math.max(0, SystemClock.elapsedRealtime() - batteryUpdatedAt);
+        }
+    }
+
+    /** Only a current-connection, recent device report may be styled as live. */
+    public static int freshBatteryPercent() {
+        synchronized (LIFECYCLE) {
+            long age = batteryAgeMs();
+            return battery >= 0 && battery <= 100 && age >= 0 && age < BATTERY_STALE_MS
+                    && owner != null && owner.ble != null
+                    && batteryConnectionGeneration == owner.ble.connectionGeneration()
+                    && (controlsActive || (active && !owner.cancelled)) ? battery : -1;
+        }
+    }
+
+    /** Shared UI label; an expired report is explicitly historical, not live. */
+    public static String batteryStatus() {
+        synchronized (LIFECYCLE) {
+            if (battery < 0 || battery > 100 || batteryUpdatedAt < 0) return "Battery unknown";
+            return freshBatteryPercent() >= 0 ? "Battery " + battery + "%"
+                    : "Battery " + battery + "% · stale (last reported)";
+        }
     }
 
     public static boolean waitingForOmi() {
@@ -318,7 +470,97 @@ public final class OmiCaptureService extends Service {
         synchronized (LIFECYCLE) { if (owner != null) owner.stopCapture(null, null); }
     }
     public static void requestDisconnect() {
-        synchronized (LIFECYCLE) { if (owner != null) owner.disconnect(); }
+        synchronized (LIFECYCLE) {
+            if (owner != null) { OmiControlsPersistence.disarm(owner); owner.disconnect(); }
+        }
+    }
+    /** Use when no live owner is guaranteed (e.g. selection/Forget UI). */
+    public static void requestDisconnect(Context context) {
+        synchronized (LIFECYCLE) {
+            OmiControlsPersistence.disarm(context);
+            if (owner != null) owner.disconnect();
+        }
+    }
+    /** Call after a successful setEnabled. Arms only the existing standby owner.
+     * Redelivers its validated controls token through Android (not a fabricated
+     * start ID), so ActivityManager records the new START_STICKY policy. No capture.
+     */
+    public static boolean synchronizeControlsRestoration(Context context) {
+        synchronized (LIFECYCLE) {
+            if (!OmiControlsPersistence.isEnabled(context)) return true;
+            if (owner == null || !controlsActive || owner.switching || owner.disconnectRequested || owner.destroyed)
+                return true; // Consent alone is not a Connect.
+            if (!OmiControlsPersistence.arm(context, owner.selectedAddress)) return false;
+            Intent restore = OmiControlsPersistence.restoreIntent(context);
+            if (restore == null) return false;
+            try {
+                if (context.startService(restore) != null) return true;
+                OmiControlsPersistence.disarm(context); return false;
+            }
+            catch (RuntimeException failure) {
+                OmiControlsPersistence.disarm(context); return false;
+            }
+        }
+    }
+    /** Payload-free, approximate health snapshot for settings; no IDs or audio/text. */
+    public static String connectionHealthSnapshot() {
+        synchronized (LIFECYCLE) {
+            return "controls_active=" + controlsActive + " capture_active=" + active
+                    + " controls_link_connected=" + controlsConnected()
+                    + (owner == null || owner.ble == null ? " transport_owner=0" : " " + owner.ble.diagnostics());
+        }
+    }
+    /** Broadcast/settings ingress only. Never starts a service, connects or records. */
+    public static void refreshCallVibrations() {
+        synchronized (LIFECYCLE) {
+            if (owner == null || !owner.callOwnerCurrent()) return;
+            OmiCaptureService target = owner;
+            OmiBle source = target.ble;
+            long epoch = target.transportEpoch, connection = source.connectionGeneration();
+            target.main.post(() -> target.refreshCallVibrations(source, epoch, connection));
+        }
+    }
+    private boolean callOwnerCurrent() {
+        return owner == this && ble != null && !switching && !disconnectRequested
+                && (controlsActive || (active && !cancelled));
+    }
+    private void refreshCallVibrations(OmiBle source, long epoch, long connection) {
+        CallVibrations controller;
+        synchronized (LIFECYCLE) {
+            if (!callOwnerCurrent() || ble != source || transportEpoch != epoch
+                    || source.connectionGeneration() != connection) return;
+            if (callVibrations != null && callConnectionGeneration != connection) callVibrations.suspend();
+            callConnectionGeneration = connection;
+            if (callVibrations == null) {
+                java.util.function.BooleanSupplier current = () -> {
+                    synchronized (LIFECYCLE) {
+                        return callOwnerCurrent() && ble.callVibrationsReady();
+                    }
+                };
+                callVibrations = new CallVibrations(this, main, current, guard -> {
+                    synchronized (LIFECYCLE) {
+                        if (!current.getAsBoolean() || !guard.getAsBoolean()) return;
+                        OmiBle target = ble;
+                        long targetEpoch = transportEpoch, targetConnection = target.connectionGeneration();
+                        java.util.function.BooleanSupplier bound = () -> {
+                            synchronized (LIFECYCLE) {
+                                return callOwnerCurrent() && ble == target && transportEpoch == targetEpoch
+                                        && target.connectionGeneration() == targetConnection && guard.getAsBoolean();
+                            }
+                        };
+                        target.requestPattern(HapticPatterns.LONG, bound);
+                    }
+                });
+            }
+            controller = callVibrations;
+        }
+        // Controller never holds its own state lock while entering the service/transport sink.
+        controller.refresh();
+    }
+    /** LIFECYCLE held. Fence guards synchronously, not behind the main queue. */
+    private void cancelCallVibrations() {
+        if (callVibrations != null) callVibrations.close();
+        callVibrations = null;
     }
     public static void readLedBrightness() {
         synchronized (LIFECYCLE) {
@@ -346,23 +588,36 @@ public final class OmiCaptureService extends Service {
         }
     }
     @Override public IBinder onBind(Intent intent) { return null; }
-    @Override public void onDestroy() { synchronized (LIFECYCLE) { disconnect(); } super.onDestroy(); }
+    @Override public void onDestroy() {
+        synchronized (LIFECYCLE) {
+            destroyed = true;
+            // Android teardown is not a user Disconnect. Keep only persisted
+            // standby intent; stop/drain capture normally and never restart it.
+            if (owner == this) disconnect();
+        }
+        super.onDestroy();
+    }
 
     /** Stop is a FIFO terminal boundary, not an interrupt of an encrypted commit. */
     private void stopCapture(String reason, String marker) {
         synchronized (LIFECYCLE) {
             if (owner != this) return;
+            cancelCallVibrations();
             if (!active) {
                 if (switching) { disconnectRequested = true; returnToControls = false; }
                 return;
             }
             if (reason != null && fatalReason == null) fatalReason = reason;
-            if (fatalReason != null) returnToControls = false;
+            if (fatalReason != null) {
+                returnToControls = false;
+                OmiControlsPersistence.disarm(this);
+            }
             // Speech/storage failure can arrive after normal Stop's terminal.
             if (marker != null) failureMarker = marker;
             if (cancelled) return;
             returnToControls = receivedPcm && fatalReason == null && !disconnectRequested;
             cancelled = true;
+            clearBattery();
             stopDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ASR_STOP_DRAIN_MS);
             publishPartial("");
             incoming.close(marker);
@@ -419,7 +674,9 @@ public final class OmiCaptureService extends Service {
             // Every gap, including final stopInternal, runs on OmiBle's FIFO.
             // Remember it even after cancellation to JOIN actual transport exit.
             synchronized (LIFECYCLE) {
-                if (controls || !current()) return;
+                if (!current()) return;
+                if (callVibrations != null) callVibrations.suspend();
+                if (controls) return;
                 transportWorker = Thread.currentThread();
                 transportThreadKnown.countDown();
                 if (!accepting()) return;
@@ -432,12 +689,15 @@ public final class OmiCaptureService extends Service {
         @Override public void onStatus(String value) {
             synchronized (LIFECYCLE) {
                 if (!accepting()) return;
+                refreshCallVibrations();
                 if (controls) {
                     transport = value;
                     controlsState = value + " · no audio recorded";
                     updateNotification();
                     if (value.contains("controls disconnected") || value.startsWith("Invalid selected Bluetooth address"))
-                        main.post(() -> { synchronized (LIFECYCLE) { if (accepting()) disconnect(); } });
+                        main.post(() -> { synchronized (LIFECYCLE) {
+                            if (accepting()) { OmiControlsPersistence.disarm(OmiCaptureService.this); disconnect(); }
+                        } });
                     return;
                 }
                 // Transport diagnostics cannot claim this service has ASR running.
@@ -499,6 +759,8 @@ public final class OmiCaptureService extends Service {
                         if (ButtonActions.isMediaAction(action)) lastButton = ButtonActions.dispatchMediaAction(OmiCaptureService.this, action);
                         else if ("flashlight".equals(action)) lastButton = TorchControl.toggle(OmiCaptureService.this);
                         else if ("shortcut".equals(action)) lastButton = ButtonActions.launchShortcut(OmiCaptureService.this, event);
+                        else if ("speak_text".equals(action)) lastButton = SpeechPlayback.playMapping(OmiCaptureService.this, event);
+                        else if ("soundboard".equals(action)) lastButton = Soundboard.playMapping(OmiCaptureService.this, event);
                         else if ("pause_start".equals(action)) {
                             lastButton = ButtonActions.dispatchMediaAction(OmiCaptureService.this, "media_pause");
                             // A bounded two-step chain: no timers, recursion or duplicate session.
@@ -516,8 +778,25 @@ public final class OmiCaptureService extends Service {
         @Override public void onLedState(OmiBle.LedState value) {
             synchronized (LIFECYCLE) { if (accepting()) ledState = value; }
         }
+        @Override public void onStorageState(OmiBle.StorageState value) {
+            synchronized (LIFECYCLE) { if (accepting()) OmiStorageSession.update(ble, value); }
+        }
+        @Override public void onStorageBatch(OmiBle.StorageBatch value) {
+            synchronized (LIFECYCLE) { if (accepting()) OmiStorageSession.received(ble, value); }
+        }
+        @Override public void onStorageTransferFailed(String reason) {
+            synchronized (LIFECYCLE) { if (accepting()) OmiStorageSession.failed(ble, reason); }
+        }
         @Override public void onBattery(int percent) {
-            synchronized (LIFECYCLE) { if (accepting()) battery = percent >= 0 && percent <= 100 ? percent : -1; }
+            synchronized (LIFECYCLE) {
+                if (!accepting()) return;
+                if (percent < 0 || percent > 100 || ble == null) clearBattery();
+                else {
+                    battery = percent;
+                    batteryUpdatedAt = SystemClock.elapsedRealtime();
+                    batteryConnectionGeneration = ble.connectionGeneration();
+                }
+            }
         }
     }; }
 
@@ -604,6 +883,7 @@ public final class OmiCaptureService extends Service {
                 }
                 // Stop shares this exact monitor: cancelled preparation cannot connect.
                 ble = new OmiBle(this, listener(++transportEpoch, false));
+                OmiStorageSession.attach(this, ble);
                 setProgress("Connecting to Omi — waiting for audio…");
                 ble.connect(address);
                 connectEnqueued = true;
@@ -815,6 +1095,7 @@ public final class OmiCaptureService extends Service {
                 synchronized (LIFECYCLE) {
                     if (owner != this) return;
                     state = finalState;
+                    OmiStorageSession.detach(ble);
                     ble = null; worker = null;
                     // Last: native speech, archive commits/finalization and wake lock
                     // are finished before deletion, recovery or restart sees idle.

@@ -27,6 +27,8 @@ public final class OmiCaptureServiceHostTest {
         service = new OmiCaptureService(); service.onCreate();
         try {
             switch(args[0]) {
+                case "call_capture": incomingCalls(false); break;
+                case "call_controls": incomingCalls(true); break;
                 case "null_intent":
                     service.onStartCommand(null,0,1); service.onStartCommand(new Intent().setAction("other"),0,2);
                     check(!OmiCaptureService.active && Service.foregroundStarts==0,"no implicit startup"); break;
@@ -51,6 +53,12 @@ public final class OmiCaptureServiceHostTest {
                     check(OmiBle.connects==0 && PreviewRecognizer.created==0 && PreviewModel.closed==1,"cancelled native warmup never connects");break;
                 case "archive_bookmark": archiveBookmark(); break;
                 case "button_mapping": buttonMapping(); break;
+                case "tts_controls": ttsControls(); break;
+                case "soundboard_controls": soundboardControls(); break;
+                case "storage_controls": storageControls(); break;
+                case "storage_live": storageLive(); break;
+                case "storage_busy_start": storageBusy(false); break;
+                case "storage_busy_controls": storageBusy(true); break;
                 case "gap": gap(); break;
                 case "initial_retry": initialRetry(); break;
                 case "stop_recovery": stopRecovery(); break;
@@ -120,18 +128,209 @@ public final class OmiCaptureServiceHostTest {
         } finally {
             Recordings.audioDelayMs=0; PreviewModelInstaller.hold=false; release(PreviewModel.gate); release(PreviewRecognizer.acceptGate); release(PreviewRecognizer.finalGate);
             release(Recordings.textGate);release(PreviewRecognizer.partialGate); release(Recordings.audioGate); release(Recordings.finishGate); release(OmiBle.stopGate);
+            if (List.of("storage_controls","storage_live","storage_busy_start","storage_busy_controls").contains(args[0])) {
+                OmiStorageSession.busy=false;
+                OmiCaptureService.requestDisconnect();
+                if (OmiCaptureService.controlsActive || (boolean)field(service,"switching"))
+                    until(() -> { Handler.drain(); return OmiBle.exited==OmiBle.connects && !OmiCaptureService.controlsActive && fieldSwitchingFalse(); });
+            }
             OmiCaptureService.requestStopCapture(); joinWorker(); Handler.drain();
             if (failure.get()!=null) throw new AssertionError("background failure",failure.get());
             check(PowerManager.held==0,"wake lock released");
             check(PreviewModel.created==PreviewModel.closed && PreviewRecognizer.created==PreviewRecognizer.closed,"native owners closed exactly once");
             check(RefinementJobService.pauses==RefinementJobService.schedules,"every capture owner resumes refinement after teardown");
-            check(RefinementJobService.pauses==(Service.foregroundStarts>0||Service.failForeground?1:0),"exactly one hook pair per owner, none for rejected starts");
+            check(RefinementJobService.pauses==(List.of("call_controls","tts_controls","soundboard_controls","storage_controls","storage_busy_controls").contains(args[0]) ? 0 : (Service.foregroundStarts>0||Service.failForeground?1:0)),"exactly one hook pair per capture owner, none for rejected starts/standby");
             check(OmiBle.connects==OmiBle.exited,"BLE thread exited before idle");
             check(!OmiCaptureService.active,"inactive after cleanup");
             for (Thread t:Thread.getAllStackTraces().keySet())
                 check(!t.isAlive() || (!t.getName().equals("omi-offline-speech") && !t.getName().equals("omi-capture") && !t.getName().equals("fake-OmiBle")),"no capture worker leak");
         }
         System.out.println("OmiCaptureServiceHostTest PASS "+args[0]+": "+assertions+" assertions");
+    }
+    static boolean fieldSwitchingFalse() {
+        try { return !(boolean)field(service,"switching"); }
+        catch (Exception e) { throw new AssertionError(e); }
+    }
+    static OmiBle storageStandby() throws Exception {
+        check(service.onStartCommand(new Intent().setAction(OmiCaptureService.ACTION_CONTROLS),0,1)==Service.START_NOT_STICKY,
+                "explicit standby remains nonsticky");
+        until(() -> OmiCaptureService.controlsConnected() && OmiCaptureService.transport.startsWith("Connecting"));
+        Handler.drain();
+        check(!OmiCaptureService.active && Recordings.created==0 && PreviewModel.created==0,
+                "storage standby creates no capture resources");
+        return OmiBle.instance;
+    }
+    static void storageAttached(OmiBle source, int count) {
+        check(OmiStorageSession.attaches==count && OmiStorageSession.attachedContext==service
+                && OmiStorageSession.attachedTransport==source,"attach receives exact service and transport once per owner");
+    }
+    static OmiBle.StorageState storageState() {
+        return new OmiBle.StorageState(true,false,true,"fixture-model","fixture-firmware","fixture-hardware",
+                "fixture-storage-ready",4096L,8192L,7L,23L,30L,2L,71L);
+    }
+    static OmiBle.StorageBatch storageBatch() {
+        return new OmiBle.StorageBatch("fixture-device-key",71L,23L,new byte[]{1,3,5,7});
+    }
+    static void storageDispatch(OmiBle source) throws Exception {
+        OmiBle.StorageState state=storageState();OmiBle.StorageBatch batch=storageBatch();
+        String reason=new String("fixture transfer failed");
+        int updates=OmiStorageSession.updates,received=OmiStorageSession.received,failed=OmiStorageSession.failed;
+        int attaches=OmiStorageSession.attaches,detaches=OmiStorageSession.detaches;
+        OmiBle.send(() -> source.listener.onStorageState(state));
+        check(OmiStorageSession.updates==updates+1 && OmiStorageSession.updatedTransport==source
+                && OmiStorageSession.updatedState==state,"storage state forwarded once with exact transport and snapshot");
+        OmiBle.send(() -> source.listener.onStorageBatch(batch));
+        check(OmiStorageSession.received==received+1 && OmiStorageSession.receivedTransport==source
+                && OmiStorageSession.receivedBatch==batch,"storage batch forwarded once with exact transport and batch");
+        check(Arrays.equals(batch.records,new byte[]{1,3,5,7}),"service dispatch does not rewrite or scrub copied records");
+        OmiBle.send(() -> source.listener.onStorageTransferFailed(reason));
+        check(OmiStorageSession.failed==failed+1 && OmiStorageSession.failedTransport==source
+                && OmiStorageSession.failedReason==reason,"transfer failure forwarded once with exact transport and reason");
+        OmiBle.send(() -> source.listener.onStorageTransferFailed(null));
+        check(OmiStorageSession.failed==failed+2 && OmiStorageSession.failedTransport==source
+                && OmiStorageSession.failedReason==null,"null transfer reason preserved for coordinator fallback");
+        check(OmiStorageSession.updates==updates+1 && OmiStorageSession.received==received+1
+                && OmiStorageSession.attaches==attaches && OmiStorageSession.detaches==detaches,
+                "storage callbacks do not cross-dispatch or change ownership");
+    }
+    static void storageFenced(OmiBle.Listener retired) {
+        int updates=OmiStorageSession.updates,received=OmiStorageSession.received,failed=OmiStorageSession.failed;
+        Object state=OmiStorageSession.updatedState,batch=OmiStorageSession.receivedBatch;
+        Object updateSource=OmiStorageSession.updatedTransport,batchSource=OmiStorageSession.receivedTransport;
+        Object failureSource=OmiStorageSession.failedTransport;String reason=OmiStorageSession.failedReason;
+        // Bypass the fake's stop filter: the unchanged service listener must fence these.
+        retired.onStorageState(storageState());retired.onStorageBatch(storageBatch());
+        retired.onStorageTransferFailed("late retired transfer failure");
+        Handler.drain();
+        check(OmiStorageSession.updates==updates && OmiStorageSession.received==received && OmiStorageSession.failed==failed,
+                "retired callbacks never enter the coordinator");
+        check(OmiStorageSession.updatedState==state && OmiStorageSession.receivedBatch==batch
+                && OmiStorageSession.updatedTransport==updateSource && OmiStorageSession.receivedTransport==batchSource
+                && OmiStorageSession.failedTransport==failureSource && OmiStorageSession.failedReason==reason,
+                "retired callbacks cannot replace current exact arguments");
+    }
+    static void storageControlsClosed() throws Exception {
+        until(() -> { Handler.drain(); return OmiBle.exited==OmiBle.connects && fieldSwitchingFalse(); });
+        check(!OmiCaptureService.controlsActive && field(service,"owner")==null,"retired controls owner fully released");
+    }
+    static void storageControls() throws Exception {
+        OmiBle first=storageStandby();storageAttached(first,1);storageDispatch(first);
+        OmiBle.stopGate=new CountDownLatch(1);stop();await(OmiBle.stopEntered);
+        check(OmiStorageSession.detaches==1 && OmiStorageSession.detachedTransports.get(0)==first,
+                "standby retirement detaches exact transport before native close completes");
+        storageFenced(first.listener);release(OmiBle.stopGate);storageControlsClosed();
+        storageFenced(first.listener);
+        OmiBle second=storageStandby();storageAttached(second,2);
+        check(second!=first,"successor owns a distinct transport");
+        storageDispatch(second);storageFenced(first.listener);
+        storageDispatch(second); // Old callbacks cannot disable the new epoch's dispatch.
+        stop();storageControlsClosed();storageFenced(second.listener);
+        check(OmiStorageSession.detachedTransports.stream().filter(t -> t==first).count()==1
+                && OmiStorageSession.detachedTransports.stream().filter(t -> t==second).count()==1,
+                "each retired standby transport detached exactly once");
+        check(Recordings.created==0 && Recordings.audioAttempts==0 && PreviewModel.created==0
+                && RefinementJobService.pauses==0,"storage hook dispatch never starts capture or import work");
+    }
+    static void storageLive() throws Exception {
+        ready();OmiBle source=OmiBle.instance;storageAttached(source,1);storageDispatch(source);
+        int archives=Recordings.created;
+        check(archives==1 && Recordings.total()==0,"storage batches are not live PCM or extra recordings");
+        OmiBle.stopGate=new CountDownLatch(1);stop();await(OmiBle.stopEntered);
+        storageFenced(source.listener);release(OmiBle.stopGate);finished();storageFenced(source.listener);
+        check(OmiStorageSession.detachedTransports.stream().filter(t -> t==source).count()==1,
+                "retired live transport must be detached with its exact identity, not null");
+        check(OmiStorageSession.attaches==1 && Recordings.created==archives,"storage callbacks never create another owner");
+    }
+    static void storageBusy(boolean controls) throws Exception {
+        OmiBle standby=controls?storageStandby():null;
+        if(controls)storageAttached(standby,1);
+        int starts=Service.foregroundStarts,stops=Service.foregroundStops,selfStops=Service.selfStops;
+        int connects=OmiBle.connects,detaches=OmiStorageSession.detaches;
+        OmiStorageSession.busy=true;
+        for(int i=0;i<3;i++) {
+            start();Handler.drain();
+            check(!OmiCaptureService.active && field(service,"worker")==null && field(service,"incoming")==null,
+                    "busy import prevents capture worker and PCM queue allocation");
+            check(Recordings.created==0 && Recordings.audioAttempts==0 && PreviewModel.created==0
+                    && PreviewRecognizer.created==0 && PreviewModelInstaller.entered.getCount()==1,
+                    "busy start prepares no speech or recording");
+            check(PowerManager.held==0 && RefinementJobService.pauses==0 && RefinementJobService.schedules==0,
+                    "busy start acquires no capture wake or refinement ownership");
+            check(OmiStorageSession.busy && OmiStorageSession.detaches==detaches
+                    && OmiStorageSession.attaches==(controls?1:0),"busy start cannot retire or replace import transport");
+            check(Service.foregroundStarts==starts && Service.foregroundStops==stops && OmiBle.connects==connects
+                    && OmiBle.stops==0,"busy start neither allocates capture nor retires standby");
+            check(OmiCaptureService.state.equals("Finish or cancel the stored-audio import before recording"),
+                    "busy start explains the import exclusion");
+            if(controls)check(OmiCaptureService.controlsConnected() && OmiBle.instance==standby
+                    && field(service,"owner")==service && Service.selfStops==selfStops,"existing standby owner stays usable");
+            else check(!OmiCaptureService.controlsActive && field(service,"owner")==null,"idle busy rejection claims no owner");
+        }
+        if(controls)storageDispatch(standby);
+        OmiStorageSession.busy=false;
+        if(controls){stop();storageControlsClosed();}
+    }
+    static void incomingCalls(boolean controls) throws Exception {
+        android.telephony.TelephonyManager.state = 1;
+        CallVibrations.setEnabled(service, true);
+        phoneEvent();
+        check(OmiBle.connects == 0 && Service.foregroundStarts == 0 && Recordings.created == 0,
+                "ring without explicit owner never starts service, connects or records");
+        android.telephony.TelephonyManager.state = 0;
+        if (controls) {
+            service.onStartCommand(new Intent().setAction(OmiCaptureService.ACTION_CONTROLS), 0, 1);
+            until(() -> OmiBle.connects == 1 && OmiCaptureService.transport.startsWith("Connecting"));
+        } else ready();
+        Handler.drain();
+        int archives = Recordings.created;
+        android.telephony.TelephonyManager.state = 1;
+        phoneEvent();
+        check(OmiBle.pulses.size() == 1 && OmiBle.pulses.get(0).getAsBoolean(), "protected receiver reaches existing owner and long pulse");
+        BooleanSupplier old = OmiBle.pulses.get(0);
+        phoneEvent(); check(OmiBle.pulses.size() == 1, "duplicate event cannot burst");
+        android.os.SystemClock.offset += 2000; phoneEvent();
+        check(OmiBle.pulses.size() == 2, "continued ringing uses same BLE owner");
+        android.telephony.TelephonyManager.state = 2;
+        check(!old.getAsBoolean(), "actual answered state fences pending write before handler");
+        phoneEvent(); android.os.SystemClock.offset += 2000; phoneEvent();
+        check(OmiBle.pulses.size() == 2, "answered call has no repeats");
+        android.telephony.TelephonyManager.state = 0; phoneEvent();
+        android.telephony.TelephonyManager.state = 1; phoneEvent();
+        check(OmiBle.pulses.size() == 3, "fresh episode requests first pulse");
+        BooleanSupplier beforeReconnect = OmiBle.pulses.get(2);
+        OmiBle.reconnectForCalls(); Handler.drain();
+        check(!beforeReconnect.getAsBoolean(), "natural reconnect retires exact old transport guard");
+        android.os.SystemClock.offset += 2000; phoneEvent();
+        check(OmiBle.pulses.size() == 4, "current ringing resumes fresh after reconnect without backlog");
+        BooleanSupplier permissionGuard = OmiBle.pulses.get(3);
+        Context.denied = "phone";
+        check(!permissionGuard.getAsBoolean(), "permission revocation blocks pending call pulse");
+        phoneEvent(); Context.denied = null;
+        check(!permissionGuard.getAsBoolean(), "permission restore cannot revive prior guard");
+        int beforeGrantRefresh = OmiBle.pulses.size();
+        android.os.SystemClock.offset += 2000;
+        OmiCaptureService.refreshCallVibrations(); Handler.drain();
+        check(OmiBle.pulses.size() == beforeGrantRefresh + 1,
+                "settings-resume refresh after permission grant resumes ringing without another phone/BLE event");
+        BooleanSupplier closing = OmiBle.pulses.get(OmiBle.pulses.size() - 1);
+        check(OmiBle.connects == 1 && Recordings.created == archives, "ringing creates no extra BLE or recording owner");
+        if (controls) check(archives == 0 && PreviewModel.created == 0 && !OmiCaptureService.active,
+                "controls-only ringing never allocates capture");
+        OmiBle.Listener retiring = OmiBle.instance.listener;
+        retiring.onBattery(73);check(OmiCaptureService.battery==73,"current owner publishes battery");
+        stop();
+        check(OmiCaptureService.battery==-1,"disconnect clears battery at the retirement fence");
+        retiring.onBattery(74);check(OmiCaptureService.battery==-1,"retired callback cannot restore battery");
+        check(!closing.getAsBoolean(), "explicit disconnect synchronously fences queued motor");
+        if (controls) {
+            until(() -> { Handler.drain(); return OmiBle.exited == 1 && Service.foregroundStops == 1; });
+        } else finished();
+        check(PowerManager.held == 0, "call lease gone after disconnect");
+        phoneEvent(); check(OmiBle.connects == 1, "late ring cannot recreate owner");
+    }
+    static void phoneEvent() {
+        new PhoneCallReceiver().onReceive(service, new Intent().setAction(android.telephony.TelephonyManager.ACTION_PHONE_STATE_CHANGED));
+        Handler.drain();
     }
     static void rejected() {
         start();check(!OmiCaptureService.active && Service.foregroundStarts==0,"rejection before foreground");
@@ -231,6 +430,46 @@ public final class OmiCaptureServiceHostTest {
         OmiBle.button(2);OmiBle.button(1);finished();
         check(Recordings.text.contains("[Omi button bookmark]"),"configured double bookmark saved");
         check(OmiCaptureService.lastButton.equals("Single press — stop"),"configured single stop");
+    }
+    static void ttsControls() throws Exception {
+        SharedPreferences.values.put("single_action", "speak_text");
+        Context.denied = "record";
+        service.onStartCommand(new Intent().setAction(OmiCaptureService.ACTION_CONTROLS), 0, 1);
+        until(() -> OmiBle.connects == 1 && OmiCaptureService.transport.startsWith("Connecting"));
+        Handler.drain();
+        OmiBle.button(ButtonEvent.SINGLE); Handler.drain();
+        check(SpeechPlayback.plays == 1 && SpeechPlayback.event == ButtonEvent.SINGLE, "standby gesture dispatches exactly once to saved mapping");
+        check(!OmiCaptureService.active && OmiCaptureService.controlsActive && Recordings.created == 0 && Recordings.audioAttempts == 0, "speech never starts capture or opens a recording");
+        check(!Context.checked.contains("record"), "standby speech does not require microphone permission");
+        OmiBle.button(ButtonEvent.SINGLE); ButtonActions.configuration++; Handler.drain();
+        check(SpeechPlayback.plays == 1, "queued speech rejects changed configuration");
+        OmiBle.send(() -> OmiBle.instance.listener.onButton(ButtonEvent.SINGLE, OmiBle.instance.connectionGeneration() - 1, ButtonActions.configuration));
+        Handler.drain(); check(SpeechPlayback.plays == 1, "stale connection cannot speak");
+        OmiBle.button(ButtonEvent.SINGLE); Handler.drain();
+        check(SpeechPlayback.plays == 2, "fresh press still dispatches");
+        service.onDestroy(); until(() -> OmiBle.exited == 1);
+    }
+    static void soundboardControls() throws Exception {
+        SharedPreferences.values.put("single_action", "soundboard");
+        Context.denied = "record";
+        service.onStartCommand(new Intent().setAction(OmiCaptureService.ACTION_CONTROLS), 0, 1);
+        until(() -> OmiBle.connects == 1 && OmiCaptureService.transport.startsWith("Connecting"));
+        Handler.drain();
+        OmiBle.button(ButtonEvent.SINGLE); Handler.drain();
+        check(Soundboard.plays == 1 && Soundboard.event == ButtonEvent.SINGLE,
+            "standby gesture dispatches once to recorded mapping");
+        check(SpeechPlayback.plays == 0, "recorded gesture never enters speech mapping");
+        check(!OmiCaptureService.active && OmiCaptureService.controlsActive && Recordings.created == 0 && Recordings.audioAttempts == 0,
+            "soundboard never starts capture or opens a recording");
+        check(!Context.checked.contains("record"), "standby soundboard needs no microphone permission");
+        OmiBle.button(ButtonEvent.SINGLE); ButtonActions.configuration++; Handler.drain();
+        check(Soundboard.plays == 1, "queued recorded clip rejects changed configuration");
+        OmiBle.send(() -> OmiBle.instance.listener.onButton(ButtonEvent.SINGLE,
+            OmiBle.instance.connectionGeneration() - 1, ButtonActions.configuration));
+        Handler.drain(); check(Soundboard.plays == 1, "stale connection cannot play recorded clip");
+        OmiBle.button(ButtonEvent.SINGLE); Handler.drain();
+        check(Soundboard.plays == 2, "fresh recorded press still dispatches");
+        service.onDestroy(); until(() -> OmiBle.exited == 1);
     }
     static void gap() throws Exception {
         Recordings.audioGate=new CountDownLatch(1);ready();OmiBle.pcm(pcm(100,3));await(Recordings.audioEntered);
@@ -979,7 +1218,11 @@ public final class OmiCaptureServiceHostTest {
     }
     static void activeUntilSaved() throws Exception {
         OmiBle.stopGate=new CountDownLatch(1);PreviewRecognizer.finalGate=new CountDownLatch(1);Recordings.finishGate=new CountDownLatch(1);
-        ready();OmiBle.pcm(pcm(100,4));until(() -> Recordings.text.size()==1);stop();await(OmiBle.stopEntered);
+        ready();OmiBle.pcm(pcm(100,4));until(() -> Recordings.text.size()==1);
+        OmiBle.instance.listener.onBattery(73);check(OmiCaptureService.battery==73,"live recording battery available");
+        stop();await(OmiBle.stopEntered);
+        check(OmiCaptureService.battery==-1,"battery cleared before blocked BLE/native/archive cleanup");
+        OmiBle.instance.listener.onBattery(74);check(OmiCaptureService.battery==-1,"late telemetry stays fenced during cleanup");
         check(OmiCaptureService.active && Service.foregroundStops==0 && OmiBle.exited==0,"foreground stays until actual BLE shutdown");
         start();check(Service.foregroundStarts==1 && Recordings.created==1,"duplicate owner rejected during teardown");
         release(OmiBle.stopGate);await(PreviewRecognizer.finalEntered);

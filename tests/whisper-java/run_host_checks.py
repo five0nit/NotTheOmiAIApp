@@ -10,17 +10,22 @@ import java.io.IOException;
 import java.util.concurrent.CountDownLatch;
 public final class WhisperNative {
  static int calls, closes, cancels; static short[] held; static short first,last;
- static boolean fail, block; static volatile boolean cancelled;
+ static boolean fail, block, timedNull, releaseOnCancel=true; static volatile boolean cancelled;
+ static volatile boolean active;
+ static TimedTranscript timedResult=new TimedTranscript(java.util.List.of(new TimedTranscript.Segment(7,31," café 🐈")));
  static CountDownLatch entered=new CountDownLatch(1), released=new CountDownLatch(1);
  public static long openFile(String path) {cancelled=false; return 1;}
  public static String transcribe(long h,short[] pcm,int threads) throws IOException {
   calls++; held=pcm; first=pcm.length==0?0:pcm[0]; last=pcm.length==0?0:pcm[pcm.length-1];
   if(fail)throw new IOException("forced");
-  if(block){entered.countDown();try{released.await();}catch(InterruptedException e){throw new IOException(e);}}
+  if(block){active=true;entered.countDown();try{released.await();}catch(InterruptedException e){throw new IOException(e);}finally{active=false;}}
   return cancelled?"":" ask \"not\"\\\n\t café 🐈 ";
  }
- public static void cancel(long h){cancels++;cancelled=true;released.countDown();}
- public static void close(long h){closes++;}
+ public static TimedTranscript transcribeTimed(long h,short[] pcm,int threads)throws IOException{
+  transcribe(h,pcm,threads);return timedNull?null:timedResult;
+ }
+ public static void cancel(long h){cancels++;cancelled=true;if(releaseOnCancel)released.countDown();}
+ public static void close(long h){if(active)throw new AssertionError("closed in-flight native owner");closes++;}
 }'''
 TEST = r'''package app.nottheomi.ai;
 import java.io.IOException;
@@ -79,5 +84,6 @@ with tempfile.TemporaryDirectory(prefix='hermes-verify-whisper-java-') as tempor
     (work/'WhisperNative.java').write_text(NATIVE)
     (work/'WrapperTest.java').write_text(TEST)
     source = ROOT/'app/src/main/java/app/nottheomi/ai'
-    subprocess.run(['javac','--release','17','-d',str(work),str(work/'WhisperNative.java'),str(work/'WrapperTest.java'),str(source/'WhisperModel.java'),str(source/'WhisperRecognizer.java')],check=True)
+    subprocess.run(['javac','--release','17','-d',str(work),str(work/'WhisperNative.java'),str(work/'WrapperTest.java'),str(source/'WhisperModel.java'),str(source/'WhisperRecognizer.java'),str(source/'TimedTranscript.java'),str(ROOT/'tests/whisper-java/TimedModelTest.java')],check=True)
     subprocess.run(['java','-cp',str(work),'app.nottheomi.ai.WrapperTest'],check=True,timeout=30)
+    subprocess.run(['java','-cp',str(work),'app.nottheomi.ai.TimedModelTest'],check=True,timeout=30)

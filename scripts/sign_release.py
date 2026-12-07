@@ -24,7 +24,7 @@ def main():
     p.add_argument('--key-dir', type=Path, required=True, help='Persistent private directory OUTSIDE repository; back it up securely')
     p.add_argument('--version', help='Must match app/build.gradle; defaults to its versionName')
     args = p.parse_args()
-    match = re.search(r"versionName\s+[\"\']([0-9]+\.[0-9]+\.[0-9]+)[\"\']", (ROOT/"app/build.gradle").read_text())
+    match = re.search(r"versionName\s+[\"\']([0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?)[\"\']", (ROOT/"app/build.gradle").read_text())
     if not match or (args.version is not None and args.version != match.group(1)):
         raise SystemExit("Release version must match app/build.gradle")
     args.version = match.group(1)
@@ -42,7 +42,7 @@ def main():
             out.write(secrets.token_urlsafe(36)+'\n')
         run(['keytool','-genkeypair','-keystore',key,'-storetype','PKCS12','-alias','release','-keyalg','RSA','-keysize','3072','-validity','10000','-dname','CN=NotTheOmiAIApp, O=Independent Android App','-storepass:file',password,'-keypass:file',password])
         key.chmod(0o600)
-    tools = args.sdk/'build-tools'/'34.0.0'
+    tools = args.sdk/'build-tools'/'35.0.0'
     output = ROOT/'app/build/outputs/apk/release'
     metadata = json.loads((output/'output-metadata.json').read_text())
     if metadata.get('applicationId') != 'app.nottheomi.ai' or metadata.get('variantName') != 'release':
@@ -64,10 +64,10 @@ def main():
         target=dest/f'NotTheOmiAIApp-{args.version}-{abi}.apk'
         with tempfile.TemporaryDirectory(prefix='nottheomi-sign-') as td:
             aligned=Path(td)/'aligned.apk'
-            run([tools/'zipalign','-f','-p','4',src,aligned])
+            run([tools/'zipalign','-f','-P','16','4',src,aligned])
             run([tools/'apksigner','sign','--ks',key,'--ks-key-alias','release','--ks-pass','file:'+str(password),'--out',target,aligned])
         signature=run([tools/'apksigner','verify','--verbose','--print-certs','--min-sdk-version','26',target])
-        run([tools/'zipalign','-c','-p','4',target])
+        run([tools/'zipalign','-c','-P','16','4',target])
         badging=run([tools/'aapt','dump','badging',target])
         perms=run([tools/'aapt','dump','permissions',target])
         assert "package: name='app.nottheomi.ai'" in badging

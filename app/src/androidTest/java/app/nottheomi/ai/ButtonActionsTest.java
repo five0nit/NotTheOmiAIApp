@@ -146,8 +146,8 @@ public final class ButtonActionsTest extends ActivityInstrumentationTestCase2<Om
         prefs.edit().putString("address","AA:BB:CC:DD:EE:FF").commit();
         main(()->{
             OmiCaptureService.controlsActive=true;refresh();
-            assertTrue(text("omi.connection.status").contains("Button-only connection — no audio saved"));
-            assertEquals("Disconnect buttons",text("omi.controls.connect"));
+            assertEquals(OmiCaptureService.controlsState+" — no audio saved",text("omi.connection.status").split("\n",2)[0]);
+            assertEquals("Disconnect Omi",text("omi.controls.connect"));
             assertFalse(((Button)field("scanButton")).isEnabled());assertFalse(((Button)field("forgetButton")).isEnabled());
             assertTrue(spinner(1).isEnabled());assertTrue(spinner(2).isEnabled());
             OmiCaptureService.active=true;refresh();assertTrue(text("omi.connection.status").contains(OmiCaptureService.state));

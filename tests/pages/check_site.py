@@ -56,19 +56,19 @@ class SiteTests(unittest.TestCase):
         self.assertIn('rel="canonical" href="' + URL + '"', self.html)
     def test_current_source_and_preview_release(self):
         for document in (self.text, self.readme):
-            for text in ("0.4.13 / build 20", "0.4.13 / versionCode 20", "preview", "prerelease", "historical", "0.3.1"):
+            for text in ("0.4.29 / build 36", "0.4.29 / versionCode 36", "preview", "prerelease", "historical", "0.3.1"):
                 self.assertTrue(text in document, "Missing current release/history detail: " + text)
             for stale in ("0.4.11 / build 18", "0.4.12 / versionCode 19", "New in source 0.4.12", "Not in the APK download", "source 0.4.12 only", "source-only controls", "ahead of the binary", "source remains at", "/releases/latest"):
                 self.assertFalse(stale in document, "Stale source/download claim: " + stale)
         for document in (self.html, self.readme):
             self.assertNotRegex(document, r'/releases/(?:tag|download)/v0\.4\.12')
-            self.assertIn("https://github.com/five0nit/NotTheOmiAIApp/releases/tag/v0.4.13", document)
-            self.assertIn("verification/PUBLIC-SOURCE-0.4.13.md", document)
+            self.assertIn("https://github.com/five0nit/NotTheOmiAIApp/releases/tag/v0.4.29", document)
+            self.assertIn("verification/PUBLIC-SOURCE-0.4.29.md", document)
     def test_latest_download_and_android_only(self):
-        apk = "https://github.com/five0nit/NotTheOmiAIApp/releases/download/v0.4.13/NotTheOmiAIApp-0.4.13-arm64-v8a.apk"
+        apk = "https://github.com/five0nit/NotTheOmiAIApp/releases/download/v0.4.29/NotTheOmiAIApp-0.4.29-arm64-v8a.apk"
         self.assertGreaterEqual(self.doc.links.count(apk), 2)
         for document in (self.html, self.readme):
-            for text in (apk, "Download v0.4.13 APK", "Android only for now", "no iOS version", "Android 8+", "API 26", "arm64-v8a"):
+            for text in (apk, "Download v0.4.29 APK", "Android only for now", "no iOS version", "Android 8+", "API 26", "arm64-v8a"):
                 self.assertTrue(text in document, "Missing download/platform detail: " + text)
             downloads = re.findall(r'https://github\.com/five0nit/NotTheOmiAIApp/releases/download/[^\s\"<)]+', document)
             self.assertEqual(set(downloads), {apk})
@@ -91,14 +91,14 @@ class SiteTests(unittest.TestCase):
         html = unescape(self.html)
         for action in ("Bookmark in transcript", "Start recording", "Stop & save", "Start / stop recording", "Play / pause music", "Pause music", "Play music", "Next track", "Previous track", "Stop music", "Fast-forward music", "Rewind music", "Media volume up", "Media volume down", "Mute / unmute media", "Phone shortcut", "No action"):
             self.assertIn(action, html)
-        for phrase in ("experimental combined taps", "650 ms", "Wearable shake is unavailable", "Included in 0.4.13"):
+        for phrase in ("experimental combined taps", "650 ms", "Wearable shake is unavailable", "Included in 0.4.29"):
             self.assertIn(phrase, html)
     def test_download_profiles_and_gesture_windows(self):
         for document in (self.text, self.readme):
             for phrase in ("Everyday", "Meeting", "Music", "manually", "Single press", "Double press", "Triple press", "Four presses", "Five presses", "650 ms", "950 ms", "1250 ms", "Four/five start with No action", "fixed", "Shorter gestures wait", "shortcut targets", "No arbitrary macros"):
                 self.assertTrue(phrase in document, "Missing profile/gesture contract: " + phrase)
         self.assertTrue("Switching profiles cancels pending gestures" in self.text)
-        self.assertTrue("Included in 0.4.13" in self.text)
+        self.assertTrue("Included in 0.4.29" in self.text)
     def test_download_smart_pause_record_and_flashlight(self):
         for document in (self.text, self.readme):
             for phrase in ("Smart: bookmark recording / play-pause idle", "controls-only standby", "Pause music → start recording", "never stops an existing recording", "Flashlight toggle", "CameraManager", "Allow flashlight permission", "does not grant permission", "locked-screen", "physical acceptance"):
@@ -108,7 +108,7 @@ class SiteTests(unittest.TestCase):
     def test_previously_source_only_controls_are_in_download(self):
         for section in ("controls", "notifications"):
             content = self.html.split('id="' + section + '"', 1)[1].split('</section>', 1)[0]
-            self.assertIn("Included in 0.4.13", content)
+            self.assertIn("Included in 0.4.29", content)
             self.assertNotIn("source-only", content)
             self.assertNotIn("Not in the APK download", content)
     def test_download_notification_selection_and_patterns(self):
@@ -119,7 +119,7 @@ class SiteTests(unittest.TestCase):
             self.assertTrue(phrase in self.text, "Missing notification guide detail: " + phrase)
     def test_retained_evidence_not_physical_certification(self):
         for document in (self.text, self.readme):
-            for phrase in ("112 targeted signed-emulator tests", "11-test", "non-additive", "not a full-suite", "not freshly rerun", "0.4.12 → 0.4.13", "USB", "exact APK bytes", "identity", "permissions", "No recording was started", "Historical 0.4.12", "125 Android instrumentation tests", "54 gesture scenarios", "641 haptic/BLE scenarios", "overlap", "pending"):
+            for phrase in ("APK integrity", "emulator tests", "host checks", "not a full-suite", "physical wearable acceptance", "pending", "Third-party soundboard recordings"):
                 self.assertTrue(phrase in document, "Missing evidence boundary: " + phrase)
     def test_library_browsing_controls(self):
         for phrase in ("Today", "All dates", "12 per page", "Refresh saved recordings", "case-insensitive substring", "without a plaintext playback cache"):
@@ -143,8 +143,8 @@ class SiteTests(unittest.TestCase):
         self.assertEqual(len(values), 1)
         data = json.loads(values[0])
         self.assertEqual(data["name"], "NotTheOmiAIApp")
-        self.assertEqual(data["softwareVersion"], "0.4.13")
-        self.assertEqual(data["downloadUrl"], "https://github.com/five0nit/NotTheOmiAIApp/releases/download/v0.4.13/NotTheOmiAIApp-0.4.13-arm64-v8a.apk")
+        self.assertEqual(data["softwareVersion"], "0.4.29")
+        self.assertEqual(data["downloadUrl"], "https://github.com/five0nit/NotTheOmiAIApp/releases/download/v0.4.29/NotTheOmiAIApp-0.4.29-arm64-v8a.apk")
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

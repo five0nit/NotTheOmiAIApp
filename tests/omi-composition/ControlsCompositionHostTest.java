@@ -182,7 +182,65 @@ public final class ControlsCompositionHostTest {
         OmiCaptureService.requestDisconnect(); until(() -> !OmiCaptureService.active);
         oneSegment(1, false);
     }
+    static void batteryStandby() throws Exception {
+        create();
+        UUID bas = UUID.fromString("0000180f-0000-1000-8000-00805f9b34fb");
+        UUID level = UUID.fromString("00002a19-0000-1000-8000-00805f9b34fb");
+        BluetoothGattService batteryService = new BluetoothGattService(bas);
+        BluetoothGattCharacteristic battery = new BluetoothGattCharacteristic(level);
+        battery.properties = BluetoothGattCharacteristic.PROPERTY_READ;
+        batteryService.add(battery); remote.services.put(bas, batteryService);
+        remote.services.remove(BUTTON_SERVICE); remote.services.remove(OmiBle.SERVICE);
+        command(OmiCaptureService.ACTION_CONTROLS); until(() -> service.adapter.connections == 1);
+        check(OmiCaptureService.controlsActive && !OmiCaptureService.controlsConnected(), "connecting is not a live standby link");
+        check(OmiCaptureService.batteryUpdatedAt == -1 && OmiCaptureService.freshBatteryPercent() == -1
+                && OmiCaptureService.batteryStatus().equals("Battery unknown"), "new connection has no guessed battery or receipt time");
+        remote.callback.onConnectionStateChange(remote, 0, BluetoothProfile.STATE_CONNECTED); Handler.drain();
+        remote.pending = null; remote.callback.onServicesDiscovered(remote, 0); Handler.drain();
+        check(OmiCaptureService.controlsConnected() && remote.pending == battery && remote.writes.isEmpty(),
+            "discovered standby reads BAS immediately without button/audio services");
+        remote.pending = null; remote.callback.onCharacteristicRead(remote, battery, new byte[]{64}, 0); Handler.drain();
+        long reported = OmiCaptureService.batteryUpdatedAt;
+        check(reported == android.os.SystemClock.elapsedRealtime() && OmiCaptureService.batteryAgeMs() == 0
+                && OmiCaptureService.freshBatteryPercent() == 64 && OmiCaptureService.batteryStatus().equals("Battery 64%"),
+            "verified report publishes matching monotonic receipt and live UI helper");
+        check(OmiCaptureService.controlsState.contains("button controls unavailable") && !remote.closed,
+            "missing buttons are truthful without losing battery standby");
+        // Simulate delayed dispatch (sleep/scheduling): one overdue poll begins now,
+        // so no completed refresh has renewed the old report at the stale boundary.
+        Handler.advance(OmiCaptureService.BATTERY_STALE_MS - 1);
+        check(remote.pending == battery && OmiCaptureService.freshBatteryPercent() == 64,
+            "pending read does not refresh receipt, old report is fresh just before expiry");
+        Handler.advance(1);
+        check(OmiCaptureService.batteryUpdatedAt == reported && OmiCaptureService.freshBatteryPercent() == -1
+                && OmiCaptureService.batteryStatus().contains("64% · stale"), "two-minute boundary labels historical value stale");
+        remote.pending = null; remote.callback.onCharacteristicRead(remote, battery, new byte[]{64}, 0); Handler.drain();
+        check(OmiCaptureService.batteryUpdatedAt > reported && OmiCaptureService.batteryAgeMs() == 0
+                && OmiCaptureService.freshBatteryPercent() == 64, "unchanged percent with new read still refreshes receipt time");
+        Handler.advance(60000);
+        remote.pending = null; remote.callback.onCharacteristicRead(remote, battery, new byte[]{101}, 0); Handler.drain();
+        check(OmiCaptureService.battery == -1 && OmiCaptureService.batteryUpdatedAt == -1
+                && OmiCaptureService.batteryAgeMs() == -1 && OmiCaptureService.batteryStatus().equals("Battery unknown"),
+            "invalid read clears both percentage and receipt, rather than clamping");
+        Handler.advance(60000);
+        remote.pending = null; remote.callback.onCharacteristicRead(remote, battery, new byte[]{0}, 0); Handler.drain();
+        check(OmiCaptureService.freshBatteryPercent() == 0, "verified zero percent is valid, not unknown");
+        noCaptureResources();
+        check(remote.writes.isEmpty() && remote.commands.isEmpty() && field(ble(), "decoder") == null
+                && field(ble(), "audioDeadline") == null && !OmiCaptureService.active,
+            "battery standby never subscribes audio, decodes, records, or constructs speech resources");
+        OmiBle.Listener oldListener = listener(ble());
+        OmiCaptureService.requestDisconnect();
+        check(OmiCaptureService.batteryUpdatedAt == -1 && OmiCaptureService.freshBatteryPercent() == -1
+                && !OmiCaptureService.controlsConnected(), "explicit disconnect synchronously revokes live battery freshness");
+        oldListener.onBattery(99);
+        quietNoRevival(1);
+        check(OmiCaptureService.battery == -1 && OmiCaptureService.batteryUpdatedAt == -1,
+            "stale service listener cannot resurrect percent or receipt timestamp");
+    }
+
     static void scenario(String name) throws Exception {
+        if (name.equals("controls_battery")) { batteryStandby(); return; }
         switch (name) {
             case "controls_multi_taps":
             case "capture_multi_taps": {

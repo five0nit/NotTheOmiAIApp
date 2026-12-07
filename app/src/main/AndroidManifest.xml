@@ -3,6 +3,8 @@
  <uses-permission android:name="android.permission.RECORD_AUDIO"/>
  <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
  <uses-permission android:name="android.permission.CAMERA"/>
+ <uses-permission android:name="android.permission.READ_PHONE_STATE"/>
+ <uses-feature android:name="android.hardware.telephony" android:required="false"/>
  <uses-feature android:name="android.hardware.camera" android:required="false"/>
  <uses-feature android:name="android.hardware.camera.autofocus" android:required="false"/>
  <uses-feature android:name="android.hardware.camera.flash" android:required="false"/>
@@ -17,9 +19,16 @@
  <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation"/>
  <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
+ <uses-permission android:name="android.permission.REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE"/>
+ <uses-permission android:name="android.permission.REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND"/>
+ <uses-feature android:name="android.software.companion_device_setup" android:required="false"/>
  <uses-feature android:name="android.hardware.bluetooth_le" android:required="false"/>
  <uses-feature android:name="android.hardware.microphone" android:required="false"/>
  <queries>
+  <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+  <!-- Discover only mailto-capable packages, then their text attachment compose activities. -->
+  <intent><action android:name="android.intent.action.SENDTO"/><data android:scheme="mailto"/></intent>
+  <intent><action android:name="android.intent.action.SEND"/><data android:mimeType="text/plain"/></intent>
   <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
   <intent><action android:name="android.intent.action.CREATE_SHORTCUT"/></intent>
  </queries>
@@ -28,7 +37,18 @@
    <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
   </activity>
   <activity android:name=".OmiSettingsActivity" android:exported="false"/>
+  <!-- No exported database or file paths. Exact expiring tokens plus read-only URI grants. -->
+  <provider android:name=".TranscriptShareProvider"
+      android:authorities="${applicationId}.transcript-share"
+      android:exported="false" android:grantUriPermissions="true"/>
+  <!-- Protected system broadcast; signature permission also prevents explicit app spoofing. -->
+  <receiver android:name=".PhoneCallReceiver" android:exported="true" android:permission="android.permission.MODIFY_PHONE_STATE">
+   <intent-filter><action android:name="android.intent.action.PHONE_STATE"/></intent-filter>
+  </receiver>
   <service android:name=".OmiCaptureService" android:exported="false" android:foregroundServiceType="connectedDevice" android:stopWithTask="false"/>
+  <service android:name=".OmiCompanionService" android:exported="true" android:enabled="@bool/omi_companion_presence_enabled" android:permission="android.permission.BIND_COMPANION_DEVICE_SERVICE">
+   <intent-filter><action android:name="android.companion.CompanionDeviceService"/></intent-filter>
+  </service>
   <service android:name=".CaptureService" android:exported="false" android:foregroundServiceType="microphone" android:stopWithTask="false"/>
   <service android:name=".RefinementJobService" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="true"/>
   <service android:name=".OmiNotificationListener" android:label="Omi notification vibrations" android:exported="true" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">

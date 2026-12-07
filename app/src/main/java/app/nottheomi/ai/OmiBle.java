@@ -39,6 +39,38 @@ public final class OmiBle {
         default void onHapticStatus(String status) {}
         /** Standard BAS percentage, 0..100; -1 means unknown/unavailable. */
         default void onBattery(int percent) {}
+        default void onStorageState(StorageState state) {}
+        default void onStorageBatch(StorageBatch batch) {}
+        /** Exactly one terminal error per rejected/failed transfer request; not metadata errors. */
+        default void onStorageTransferFailed(String message) {}
+    }
+    /** Unknown numeric fields are -1. Snapshot is revoked synchronously on Stop/loss. */
+    public static final class StorageState {
+        public final boolean supported, busy, canImport;
+        public final String model, firmware, hardware, message;
+        public final long usedBytes, freeBytes, unreadPackets, readSequence, writeSequence, droppedPackets;
+        public final Long ringId;
+        public StorageState(boolean supported, boolean busy, boolean canImport, String model, String firmware,
+                String hardware, String message, long usedBytes, long freeBytes, long unreadPackets,
+                long readSequence, long writeSequence, long droppedPackets, Long ringId) {
+            this.supported = supported; this.busy = busy; this.canImport = canImport;
+            this.model = model; this.firmware = firmware; this.hardware = hardware; this.message = message;
+            this.usedBytes = usedBytes; this.freeBytes = freeBytes; this.unreadPackets = unreadPackets;
+            this.readSequence = readSequence; this.writeSequence = writeSequence;
+            this.droppedPackets = droppedPackets; this.ringId = ringId;
+        }
+    }
+    /** Complete validated wire records, never a partial transfer or archive-success claim.
+     * deviceKey is internal identity only: do not render/log/export it. */
+    public static final class StorageBatch {
+        public final String deviceKey;
+        public final Long ringId;
+        public final long startSequence;
+        public final byte[] records;
+        public StorageBatch(String deviceKey, Long ringId, long startSequence, byte[] records) {
+            this.deviceKey = deviceKey; this.ringId = ringId; this.startSequence = startSequence;
+            this.records = records.clone();
+        }
     }
     /** Device-reported current brightness; not proof of flash persistence. */
     public static final class LedState {
@@ -69,30 +101,73 @@ public final class OmiBle {
     private static final UUID FEATURES = UUID.fromString("19b10021-e8f2-537e-4f6c-d104768a1214");
     private static final long HAPTIC_FRESH_MS = 2000;
     private static final UUID CCC = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
+    private static final UUID DEVICE_INFO = UUID.fromString("0000180a-0000-1000-8000-00805f9b34fb");
+    private static final UUID MODEL = UUID.fromString("00002a24-0000-1000-8000-00805f9b34fb");
+    private static final UUID FIRMWARE = UUID.fromString("00002a26-0000-1000-8000-00805f9b34fb");
+    private static final UUID HARDWARE = UUID.fromString("00002a27-0000-1000-8000-00805f9b34fb");
+    private static final UUID STORAGE_SERVICE = UUID.fromString("30295780-4301-eabd-2904-2849adfeae43");
+    private static final UUID STORAGE_DATA = UUID.fromString("30295781-4301-eabd-2904-2849adfeae43");
+    private static final UUID STORAGE_STATUS = UUID.fromString("30295782-4301-eabd-2904-2849adfeae43");
+    // 17/18/19 DIS reads; 20 status; 21 optional MTU; 22 storage CCC;
+    // 23 INFO write; 24 INFO response; 25 READ write; 26 bounded READ stream.
+    private BluetoothGattCharacteristic storageTarget, storageData;
+    private BluetoothGattDescriptor storageDescriptor;
+    private boolean storageSubscribed, storageInfoAck;
+    private volatile long storageToken, storageCancellation;
+    private long storageGeneration, storageActiveCancellation;
+    private String storageModel = "", storageFirmware = "", storageHardware = "";
+    private OmiStorageProtocol.Status storageStatus;
+    private OmiStorageProtocol.Info storageInfo, storageInfoResponse;
+    private OmiStorageProtocol.Transfer storageTransfer;
+    private static StorageState unknownStorage(String message) {
+        return new StorageState(false, false, false, "", "", "", message, -1, -1, -1, -1, -1, -1, null);
+    }
+    private volatile StorageState storageState = unknownStorage("Connect your Omi and refresh storage");
     private final Context context; private final Listener listener;
     // One queue owns GATT state, framing, decode and listener delivery. Splitting
     // decode from button/gap delivery would reorder task boundaries.
     private final Object workerLock = new Object();
+    // A foreground service does not keep the CPU awake. Cover native button ingress,
+    // gesture timers and the main-thread handoff; playback takes its own lease.
+    // Never hold a permanent standby lock or wake the display.
+    private android.os.PowerManager.WakeLock buttonWake;
+    // Separate from both the five-second button handoff lease and capture ownership.
+    // Each burst has one elapsed deadline, shared by failed opens and fresh GATTs.
+    private static final long CONTROLS_WAKE_BUDGET_MS = 60000L, CONTROLS_WAKE_COOLDOWN_MS = 300000L;
+    private static final int MAX_BUTTON_RECOVERY_RETRIES = 2;
+    // All recovery power fields are guarded by workerLock; cooldown survives reselection.
+    private android.os.PowerManager.WakeLock controlsRecoveryWake;
+    private Runnable controlsWakeExpiry;
+    private long controlsWakeUntil = -1, controlsWakeNextAllowed, controlsWakeAttemptUntil = -1;
+    private int buttonRecoveryFailures;
     private HandlerThread worker;
     private Handler handler;
     private final BluetoothAdapter adapter;
     private BluetoothLeScanner scanner; private volatile BluetoothGatt gatt;
     private String selected; private boolean stopped = true, scanning; private int retry;
+    // Quiet button standby is healthy without periodic presses. Retire old retry
+    // debt only after a full subscribed minute; rapid CCC/loss flaps still back off.
+    private static final long CONTROLS_STABLE_MS = 60000L;
+    private long controlsSubscribedAt = -1, controlsSubscribedGeneration = -1;
+    // Guarded by workerLock. Native loss ends credit before queued work drains.
+    private long nativeLossAt = -1;
     private volatile int operation;
     private final AtomicLong selectionEpoch = new AtomicLong();
     private final AtomicLong connectionGeneration = new AtomicLong();
     private volatile long gattGeneration;
-    private boolean controlsOnly;
+    private volatile boolean controlsOnly;
     private long activeSelection;
     // Operations 1..5 are connect/MTU/discover/codec/audio CCC; 6 is idle,
-    // 7 is button CCC (required in controls-only mode); 8/9/10 are LED
+    // 7 is optional button CCC; 8/9/10 are LED
     // read/write/readback; 11 is BAS read;
     // 12 is the bounded settling delay before one incomplete-discovery recheck.
     // 13/15 are first/subsequent haptic writes; 14 reserves the inter-pulse gap.
     // 16 reads modern firmware capabilities before each pattern; legacy UUID alone is not support.
     // Audio and buttons keep flowing during optional operations.
     private Runnable deadline, audioDeadline, retryTask;
-    private boolean audioReady, buttonReady, audioReceived, discoveryRechecked;
+    private volatile boolean audioReady, buttonReady, controlsReady;
+    private boolean controlsSetupPending; // initial optional BAS starts only after button outcome
+    private boolean audioReceived, discoveryRechecked;
     private BluetoothGattCharacteristic codecCharacteristic, audioCharacteristic, buttonCharacteristic;
     private BluetoothGattDescriptor pendingDescriptor;
     private BluetoothGattCharacteristic ledCharacteristic;
@@ -117,17 +192,24 @@ public final class OmiBle {
     private long gestureConfiguration;
     // In-memory, payload-free diagnostics. Never retain packet bytes, selection,
     // user strings or transcript text. Counters are approximate live snapshots.
-    private enum Event { OPEN, CONNECTION_CALLBACK, NATIVE_LOSS, GATT_TIMEOUT, AUDIO_TIMEOUT, FAILURE, STOP_OR_REPLACE }
+    private enum Event { OPEN, CONNECTION_CALLBACK, NATIVE_LOSS_INGRESS, NATIVE_LOSS, GATT_TIMEOUT, AUDIO_TIMEOUT, FAILURE, STOP_OR_REPLACE,
+        RETRY_ENQUEUE, RETRY_FIRE, BUTTON_CCC, CONTROLS_WAKE_START, CONTROLS_WAKE_RELEASE, CONTROLS_WAKE_UNAVAILABLE }
+    private volatile long buttonCccAt = -1, buttonCccGeneration = -1;
+    private volatile int buttonCccStatus = -1;
+    private final AtomicLong buttonIngressPackets = new AtomicLong(), lastButtonIngressAt = new AtomicLong(-1);
+    private volatile long lastButtonIngressUptime = -1, lastButtonIngressGeneration = -1;
     private final ArrayDeque<String> diagnosticEvents = new ArrayDeque<>();
     private final AtomicLong ingressPackets = new AtomicLong(), lastIngressAt = new AtomicLong(-1);
     private volatile long openedConnections, decodedFrames, decodedSamples, lastDecodedAt = -1;
     private volatile int lastConnectionStatus = -1, negotiatedMtu = -1;
     private volatile Event lastCloseReason = Event.STOP_OR_REPLACE;
-    private void diagnosticEvent(Event event, int value) {
+    private void diagnosticEvent(Event event, int value) { diagnosticEvent(event, value, ""); }
+    private void diagnosticEvent(Event event, int value, String timing) {
         synchronized (diagnosticEvents) {
             if (diagnosticEvents.size() == 32) diagnosticEvents.removeFirst();
-            diagnosticEvents.addLast("elapsed_ms=" + SystemClock.elapsedRealtime() + " event=" + event
-                + " value=" + value + " operation=" + operation);
+            diagnosticEvents.addLast("elapsed_ms=" + SystemClock.elapsedRealtime() + " uptime_ms=" + SystemClock.uptimeMillis()
+                + " event=" + event + " value=" + value + " operation=" + operation
+                + " generation=" + gattGeneration + timing);
         }
     }
     String diagnostics() {
@@ -138,7 +220,14 @@ public final class OmiBle {
             + " connection_status=" + lastConnectionStatus + " mtu=" + negotiatedMtu + " close_reason=" + lastCloseReason
             + " ingress_packets=" + ingressPackets.get() + " ingress_age_ms=" + (ingress < 0 ? -1 : Math.max(0, now-ingress))
             + " decoded_frames=" + decodedFrames + " decoded_samples=" + decodedSamples
-            + " decoded_age_ms=" + (decoded < 0 ? -1 : Math.max(0, now-decoded)) + "\n" + history;
+            + " decoded_age_ms=" + (decoded < 0 ? -1 : Math.max(0, now-decoded))
+            + " button_ccc_current=" + (buttonReady && gatt != null && buttonCccGeneration == connectionGeneration.get())
+            + " button_ccc_generation=" + buttonCccGeneration + " button_ccc_elapsed_ms=" + buttonCccAt
+            + " button_ccc_status=" + buttonCccStatus + " button_ingress_packets=" + buttonIngressPackets.get()
+            + " button_ingress_elapsed_ms=" + lastButtonIngressAt.get() + " button_ingress_uptime_ms=" + lastButtonIngressUptime
+            + " button_ingress_generation=" + lastButtonIngressGeneration
+            + " button_ingress_age_ms=" + (lastButtonIngressAt.get() < 0 ? -1 : Math.max(0, now-lastButtonIngressAt.get()))
+            + "\n" + history;
     }
     public OmiBle(Context context, Listener listener) {
         this.context = context.getApplicationContext(); this.listener = listener;
@@ -146,6 +235,239 @@ public final class OmiBle {
         adapter = manager == null ? null : manager.getAdapter();
         listener.onLedState(ledState);
         listener.onBattery(-1);
+    }
+    public StorageState storageState() {
+        return storageConnected() ? storageState : unknownStorage("Storage disconnected; refresh after connecting");
+    }
+    public boolean storageConnected() {
+        return gatt != null && gattGeneration == connectionGeneration.get() && (audioReady || controlsReady);
+    }
+    /** Explicit firmware/status + INFO inspection; no connection/audio setup.
+     * INFO can flush firmware pending writes/repair storage; not a non-mutating read. */
+    public void refreshStorage() { requestStorage(false, 0, 0); }
+    /** Import is gated on the audited advertised app-owned-reclaim contract. */
+    public void readStoredAudio(long startSequence, int maxRecords) { requestStorage(true, startSequence, maxRecords); }
+    public void cancelStorage() {
+        synchronized (workerLock) {
+            final BluetoothGatt remote = gatt;
+            final long generation = connectionGeneration.get();
+            storageToken++; storageCancellation++; // Fence queued requests and notifications at cancellation ingress.
+            if (handler != null) handler.post(() -> {
+                if (current(remote) && generation == connectionGeneration.get() && storageOperation()) storageFailure(remote, "Storage transfer cancelled; optional controls paused until reconnect", true);
+            });
+        }
+    }
+    private boolean storageOperation() { return operation >= 17 && operation <= 26; }
+    private boolean storageCurrent(BluetoothGatt remote) {
+        return current(remote) && storageGeneration == connectionGeneration.get()
+            && storageActiveCancellation == storageCancellation && !ledQuarantined;
+    }
+    private void requestStorage(boolean transfer, long startSequence, int maxRecords) {
+        synchronized (workerLock) {
+            final BluetoothGatt remote = gatt;
+            final long generation = connectionGeneration.get();
+            final int entryOperation = operation;
+            final long cancellation = storageCancellation;
+            if (handler == null || !storageConnected()) { rejectStorage(transfer, "Connect your Omi before using storage"); return; }
+            // Unlike postEvent, an explicit request must receive a terminal rejection even
+            // when a queued Stop/selection invalidates it before worker dispatch.
+            handler.post(() -> {
+                if (!current(remote) || generation != connectionGeneration.get() || cancellation != storageCancellation || !storageConnected()) {
+                    rejectStorage(transfer, "Storage request cancelled: connection changed"); return;
+                }
+                if (entryOperation != 6 || operation != 6 || ledQuarantined) {
+                    rejectStorage(transfer, ledQuarantined ? "Optional controls unavailable until natural reconnect" : "Omi is busy; retry storage explicitly"); return;
+                }
+                if (transfer && (!controlsOnly || !storageState.canImport || storageInfo == null
+                        || !storageInfo.nonReclaimingContract() || !storageSubscribed)) {
+                    rejectStorage(true, "Import requires standby and a verified storage inspection"); return;
+                }
+                if (transfer && (maxRecords <= 0 || maxRecords > OmiStorageProtocol.MAX_RECORDS || startSequence < storageInfo.readSequence
+                        || startSequence >= storageInfo.writeSequence)) {
+                    rejectStorage(true, "Requested storage range is unavailable or exceeds 1024 records"); return;
+                }
+                storageToken++; storageGeneration = generation; storageActiveCancellation = cancellation;
+                operation = transfer ? 25 : 17;
+                try {
+                    if (transfer) {
+                        int count = (int)Math.min((long)maxRecords, storageInfo.writeSequence - startSequence);
+                        storageTransfer = new OmiStorageProtocol.Transfer(startSequence, count);
+                        publishStorage(true, "Copying stored audio; no delete/advance commands (firmware overwrite/repair remains possible)");
+                        if (storageCurrent(remote)) writeStorage(remote, OmiStorageProtocol.readCommand(startSequence, count), 25);
+                    } else {
+                        storageInfo = storageInfoResponse = null; storageStatus = null;
+                        storageModel = storageFirmware = storageHardware = ""; storageInfoAck = false;
+                        publishStorage(true, "Reading device model and firmware");
+                        if (storageCurrent(remote)) readStorageField(remote, DEVICE_INFO, MODEL, 17);
+                    }
+                } catch (RuntimeException e) { storageFailure(remote, "Storage operation failed; optional controls paused", true); }
+            });
+        }
+    }
+    private void rejectStorage(boolean transfer, String message) {
+        if (transfer) listener.onStorageTransferFailed(message);
+        // Rejecting another request cannot revoke the owner of a busy lane.
+        if (!storageState.busy) publishStorage(false, message);
+    }
+    private void publishStorage(boolean busy, String message) {
+        boolean supported = OmiStorageProtocol.ringFirmware(storageModel, storageFirmware, storageHardware);
+        OmiStorageProtocol.Info info = storageInfo;
+        storageState = new StorageState(supported, busy,
+            supported && !busy && controlsOnly && !ledQuarantined && info != null && info.nonReclaimingContract()
+                && info.writeSequence > info.readSequence && storageConnected(),
+            storageModel, storageFirmware, storageHardware, message,
+            storageStatus == null ? -1 : storageStatus.usedBytes,
+            storageStatus == null ? -1 : storageStatus.freeBytes,
+            info != null ? info.writeSequence - info.readSequence : storageStatus == null ? -1 : storageStatus.unreadPackets,
+            info == null ? -1 : info.readSequence, info == null ? -1 : info.writeSequence,
+            info == null ? -1 : info.droppedPackets, info == null ? null : info.ringId);
+        listener.onStorageState(storageState);
+    }
+    private BluetoothGattCharacteristic storageCharacteristic(BluetoothGatt remote, UUID serviceId, UUID id, int properties) {
+        BluetoothGattService service = remote.getService(serviceId);
+        if (service == null || !serviceId.equals(service.getUuid())) return null;
+        BluetoothGattCharacteristic target = service.getCharacteristic(id);
+        return target != null && id.equals(target.getUuid()) && (target.getProperties() & properties) == properties ? target : null;
+    }
+    private void readStorageField(BluetoothGatt remote, UUID serviceId, UUID id, int op) {
+        if (!storageCurrent(remote)) return;
+        storageTarget = storageCharacteristic(remote, serviceId, id, BluetoothGattCharacteristic.PROPERTY_READ);
+        if (storageTarget == null) { storageFailure(remote, "Storage unsupported: required device information or status characteristic missing", false); return; }
+        arm(op);
+        if (!remote.readCharacteristic(storageTarget)) storageFailure(remote, "Storage read rejected; refresh explicitly", false);
+    }
+    private void storageRead(BluetoothGatt remote, BluetoothGattCharacteristic target, byte[] value, int status) {
+        final long token = storageToken;
+        postEvent(() -> {
+            if (!storageCurrent(remote) || token != storageToken || operation < 17 || operation > 20 || target != storageTarget) return;
+            try {
+                if (status != BluetoothGatt.GATT_SUCCESS) { storageFailure(remote, "Storage metadata read failed", false); return; }
+                int stage = operation; cancelDeadline(); storageTarget = null;
+                if (stage == 17) {
+                    storageModel = OmiStorageProtocol.identity(value); readStorageField(remote, DEVICE_INFO, FIRMWARE, 18);
+                } else if (stage == 18) {
+                    storageFirmware = OmiStorageProtocol.identity(value); readStorageField(remote, DEVICE_INFO, HARDWARE, 19);
+                } else if (stage == 19) {
+                    storageHardware = OmiStorageProtocol.identity(value);
+                    if (!OmiStorageProtocol.ringFirmware(storageModel, storageFirmware, storageHardware)) {
+                        storageFailure(remote, "Storage protocol unverified for this model/firmware; no file list or import attempted", false); return;
+                    }
+                    readStorageField(remote, STORAGE_SERVICE, STORAGE_STATUS, 20);
+                } else {
+                    storageStatus = OmiStorageProtocol.status(value);
+                    if (negotiatedMtu < OmiStorageProtocol.MIN_INFO_MTU) {
+                        arm(21);
+                        if (!remote.requestMtu(247)) storageFailure(remote, "Storage INFO needs ATT MTU 44 or larger", false);
+                    } else subscribeStorage(remote);
+                }
+            } catch (RuntimeException e) {
+                // Includes IllegalArgumentException from a native follow-up after
+                // the read callback. Never assume an exception means not submitted.
+                storageFailure(remote, "Invalid metadata or uncertain storage submission; optional controls paused", true);
+            }
+        });
+    }
+    private void subscribeStorage(BluetoothGatt remote) {
+        if (!storageCurrent(remote)) return;
+        BluetoothGattCharacteristic target = storageCharacteristic(remote, STORAGE_SERVICE, STORAGE_DATA,
+            BluetoothGattCharacteristic.PROPERTY_WRITE | BluetoothGattCharacteristic.PROPERTY_NOTIFY);
+        if (target == null) { storageFailure(remote, "Storage ring control unavailable", false); return; }
+        if (storageSubscribed && target == storageData) { writeStorage(remote, OmiStorageProtocol.infoCommand(), 23); return; }
+        storageData = target; storageSubscribed = false;
+        storageDescriptor = target.getDescriptor(CCC);
+        if (storageDescriptor == null || !remote.setCharacteristicNotification(target, true)
+                || !storageDescriptor.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)) {
+            storageFailure(remote, "Storage notifications unavailable", false); return;
+        }
+        arm(22);
+        if (!remote.writeDescriptor(storageDescriptor)) storageFailure(remote, "Storage notification subscription rejected", false);
+    }
+    private void storageDescriptorWritten(BluetoothGatt remote, BluetoothGattDescriptor target, int status) {
+        if (!storageCurrent(remote) || operation != 22 || target != storageDescriptor) return;
+        cancelDeadline(); storageDescriptor = null;
+        if (status != BluetoothGatt.GATT_SUCCESS) { storageFailure(remote, "Storage notification subscription failed", false); return; }
+        storageSubscribed = true;
+        try { writeStorage(remote, OmiStorageProtocol.infoCommand(), 23); }
+        catch (RuntimeException e) { storageFailure(remote, "Storage INFO submission uncertain", true); }
+    }
+    private void writeStorage(BluetoothGatt remote, byte[] command, int op) {
+        if (!storageCurrent(remote)) return;
+        if (storageData != storageCharacteristic(remote, STORAGE_SERVICE, STORAGE_DATA,
+                BluetoothGattCharacteristic.PROPERTY_WRITE | BluetoothGattCharacteristic.PROPERTY_NOTIFY)) {
+            storageFailure(remote, "Storage control changed; refresh required", false); return;
+        }
+        storageData.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+        if (!storageData.setValue(command)) { storageFailure(remote, "Cannot prepare storage request", false); return; }
+        arm(op);
+        if (!remote.writeCharacteristic(storageData)) storageFailure(remote, "Storage command rejected", true);
+    }
+    private void storageWritten(BluetoothGatt remote, BluetoothGattCharacteristic target, int status) {
+        if (!storageCurrent(remote) || target != storageData || (operation != 23 && operation != 25)) return;
+        if (status != BluetoothGatt.GATT_SUCCESS) { storageFailure(remote, "Storage command acknowledgement failed", true); return; }
+        int next = operation == 23 ? 24 : 26;
+        // Native ATT completion precedes the response/stream deadline; an early
+        // notification must not release Android's pending write or start a read.
+        arm(next); finishStorageResponse(remote);
+    }
+    private void storageNotification(BluetoothGatt remote, BluetoothGattCharacteristic target, byte[] value, long token, long generation) {
+        if (!storageCurrent(remote) || target != storageData || token != storageToken || generation != connectionGeneration.get()) return;
+        try {
+            if (operation == 23 || operation == 24) {
+                if (value != null && value.length == 2 && value[0] == 1 && value[1] == 0 && !storageInfoAck && storageInfoResponse == null)
+                    storageInfoAck = true;
+                else {
+                    if (storageInfoResponse != null) throw new IllegalArgumentException("Duplicate storage INFO");
+                    storageInfoResponse = OmiStorageProtocol.info(value);
+                }
+            } else if (operation == 25 || operation == 26) {
+                if (storageTransfer == null) throw new IllegalArgumentException("Unexpected storage data");
+                storageTransfer.accept(value);
+            } else {
+                // Unsolicited/late events cannot satisfy any future transfer, nor
+                // cancel another optional operation's pending native deadline.
+                if (storageOperation()) storageFailure(remote, "Unexpected storage notification; optional controls paused", true);
+                else { quarantineOptional(); storageInfo = null; publishStorage(false, "Late storage notification; refresh after natural reconnect"); }
+                return;
+            }
+            finishStorageResponse(remote);
+        } catch (RuntimeException e) { storageFailure(remote, "Invalid or rejected storage response; optional controls paused", true); }
+    }
+    private void finishStorageResponse(BluetoothGatt remote) {
+        if (!storageCurrent(remote)) return;
+        if (operation == 24 && storageInfoResponse != null) {
+            storageInfo = storageInfoResponse; storageInfoResponse = null;
+            cancelDeadline(); operation = 6;
+            publishStorage(false, storageInfo.nonReclaimingContract()
+                ? (controlsOnly ? "Storage contract verified; bounded copy available; firmware overwrite/repair remains possible" : "Storage verified; stop recording before historical import")
+                : "Storage status only: firmware may auto-reclaim on READ; import disabled");
+        } else if (operation == 26 && storageTransfer != null && storageTransfer.complete()) {
+            StorageBatch batch = new StorageBatch(selected, storageInfo.ringId, storageTransfer.startSequence, storageTransfer.records());
+            storageTransfer.discard(); storageTransfer = null;
+            cancelDeadline(); operation = 6;
+            publishStorage(false, "Stored audio transfer validated; waiting for local archive import");
+            if (storageCurrent(remote)) listener.onStorageBatch(batch);
+            else listener.onStorageTransferFailed("Storage transfer cancelled: connection changed before delivery");
+        }
+    }
+    private void storageFailure(BluetoothGatt remote, String message, boolean quarantine) {
+        if (!current(remote) || !storageOperation()) return;
+        boolean transfer = storageTransfer != null;
+        if (storageTransfer != null) storageTransfer.discard();
+        storageTransfer = null; storageInfo = storageInfoResponse = null; storageTarget = null; storageDescriptor = null;
+        cancelDeadline(); operation = 6;
+        if (quarantine) quarantineOptional();
+        publishStorage(false, message);
+        if (transfer) listener.onStorageTransferFailed(message);
+    }
+    private void resetStorage() {
+        boolean transfer = storageTransfer != null;
+        if (storageTransfer != null) storageTransfer.discard();
+        storageTransfer = null; storageInfo = storageInfoResponse = null; storageStatus = null;
+        storageTarget = storageData = null; storageDescriptor = null; storageSubscribed = false;
+        storageModel = storageFirmware = storageHardware = ""; storageToken++;
+        storageState = unknownStorage("Storage disconnected; refresh after connecting");
+        listener.onStorageState(storageState);
+        if (transfer) listener.onStorageTransferFailed("Storage transfer cancelled: disconnected");
     }
     public void readLedBrightness() { requestLed(false, -1); }
     public void setLedBrightness(int value) { requestLed(true, value); }
@@ -286,6 +608,15 @@ public final class OmiBle {
      * Compare against Listener.onButton(event, generation) at downstream dispatch.
      * This is an instance-local invalidation token, not connection readiness. */
     public long connectionGeneration() { return connectionGeneration.get(); }
+    /** Discovered standby link, not merely an active connection/retry request. */
+    public boolean controlsConnected() {
+        return controlsOnly && controlsReady && gatt != null && gattGeneration == connectionGeneration.get();
+    }
+    /** Readiness only, never opens a link. The optional lane still owns busy/drop/quarantine. */
+    boolean callVibrationsReady() {
+        return gatt != null && gattGeneration == connectionGeneration.get()
+                && (audioReady || (controlsOnly && buttonReady));
+    }
     private void requestLed(boolean write, int value) {
         // Capture the connection at entry, not at dispatch: commands must never
         // migrate across a queued Stop, selection, or natural reconnect.
@@ -389,26 +720,39 @@ public final class OmiBle {
     }
     private void scheduleBattery(BluetoothGatt remote, long delay) {
         cancelBatteryPoll();
-        if (!current(remote) || !audioReady || ledQuarantined) return;
+        if (!current(remote) || !(audioReady || controlsReady) || ledQuarantined) return;
         batteryPoll = new Runnable() { @Override public void run() {
-            if (batteryPoll != this || !current(remote) || !audioReady || ledQuarantined) return;
+            if (batteryPoll != this || !current(remote) || !(audioReady || controlsReady) || ledQuarantined) return;
             batteryPoll = null;
             // Skip a busy lane for this interval. Never cancel/delay a LED
             // deadline/readback or enqueue a second native ATT operation.
             scheduleBattery(remote, BATTERY_REFRESH_MS);
-            if (operation != 6) return;
-            try {
-                BluetoothGattCharacteristic target = findBattery(remote);
-                if (target == null) { batteryCharacteristic = null; listener.onBattery(-1); return; }
-                if (!current(remote, 6) || ledQuarantined) return;
-                batteryCharacteristic = target; arm(11);
-                if (current(remote, 11) && !remote.readCharacteristic(target)) batteryFailure(remote, false);
-            } catch (RuntimeException e) {
-                // Includes permission loss: native submission is uncertain.
-                batteryFailure(remote, true);
-            }
+            readBattery(remote);
         } };
         handler.postDelayed(batteryPoll, delay);
+    }
+    private void readBattery(BluetoothGatt remote) {
+        if (!current(remote, 6) || !(audioReady || controlsReady) || ledQuarantined) return;
+        try {
+            BluetoothGattCharacteristic target = findBattery(remote);
+            if (target == null) {
+                batteryCharacteristic = null; listener.onBattery(-1); return;
+            }
+            if (!current(remote, 6) || ledQuarantined) return;
+            batteryCharacteristic = target; arm(11);
+            if (current(remote, 11) && !remote.readCharacteristic(target)) batteryFailure(remote, false);
+        } catch (RuntimeException e) {
+            // Includes permission loss: native submission is uncertain.
+            batteryFailure(remote, true);
+        }
+    }
+    private void finishControlsSetup(BluetoothGatt remote) {
+        if (!current(remote, 6) || !controlsSetupPending) return;
+        controlsSetupPending = false;
+        // Buttons are now acknowledged or known unsupported. BAS remains optional.
+        if (ledQuarantined) return;
+        scheduleBattery(remote, BATTERY_REFRESH_MS);
+        readBattery(remote);
     }
     private void batteryFailure(BluetoothGatt remote, boolean quarantine) {
         if (!current(remote)) return;
@@ -420,7 +764,8 @@ public final class OmiBle {
         // Battery is telemetry, never evidence of PCM life or retry recovery.
     }
     private void batteryRead(BluetoothGatt remote, BluetoothGattCharacteristic target, byte[] value, int status) { postEvent(() -> {
-        if (!current(remote, 11) || ledQuarantined || target != batteryCharacteristic) return;
+        if (!current(remote, 11) || gattGeneration != connectionGeneration.get()
+                || ledQuarantined || target != batteryCharacteristic) return;
         try {
             if (findBattery(remote) != target || status != BluetoothGatt.GATT_SUCCESS ||
                 value == null || value.length != 1 || (value[0] & 255) > 100) {
@@ -431,15 +776,20 @@ public final class OmiBle {
         listener.onBattery(value[0] & 255);
     }); }
     private interface SelectionAction { void run(long request); }
-    private void select(SelectionAction action) {
+    private void select(SelectionAction action) { select(action, false); }
+    private void select(SelectionAction action, boolean protectControls) {
         synchronized (workerLock) {
             connectionGeneration.incrementAndGet();
             long request = selectionEpoch.incrementAndGet();
+            releaseControlsWakeLocked();
+            controlsWakeAttemptUntil = -1; // Explicit selection may use only this burst's remaining time.
             if (handler == null) {
                 worker = new HandlerThread("OmiBle"); worker.start();
                 handler = new Handler(worker.getLooper());
             }
-            handler.post(() -> { if (request == selectionEpoch.get()) action.run(request); });
+            // Cover initial queued connection setup as well as native-loss ingress.
+            if (protectControls) wakeForControlsLocked(request);
+            if (handler != null) handler.post(() -> { if (request == selectionEpoch.get()) action.run(request); });
         }
     }
     // Late platform callbacks never create a worker after stop. The epoch also
@@ -468,16 +818,18 @@ public final class OmiBle {
     }); }
     /** Existing capture mode: codec, audio CCC, then optional button CCC. */
     public void connect(String address) { connect(address, false); }
-    /** Button-only mode: no codec read, audio CCC, decoder, or audio watchdog.
-     * Missing button support is a visible retryable failure, never audio fallback. */
+    /** Battery/controls standby: no codec read, audio CCC, decoder or audio watchdog.
+     * Button CCC comes first. Known missing support still permits battery telemetry. */
     public void connectControls(String address) { connect(address, true); }
     private void connect(String address, boolean controls) { select(request -> {
-        stopInternal();
+        stopInternal(false); // Keep the new request's ingress lease through old-GATT retirement.
         if (request != selectionEpoch.get()) return;
         activeSelection = request; controlsOnly = controls;
-        if (address == null || !BluetoothAdapter.checkBluetoothAddress(address)) { listener.onStatus("Invalid selected Bluetooth address"); return; }
-        selected = address; stopped = false; retry = 0; open();
-    }); }
+        if (address == null || !BluetoothAdapter.checkBluetoothAddress(address)) {
+            releaseControlsWake(); listener.onStatus("Invalid selected Bluetooth address"); return;
+        }
+        selected = address; stopped = false; retry = 0; buttonRecoveryFailures = 0; open();
+    }, controls); }
     public void stop() { stop(null); }
     /** Completion runs after native disconnect/close and stopInternal(), outside
      * workerLock. Normally on the BLE worker after quitSafely is requested; on the
@@ -488,11 +840,12 @@ public final class OmiBle {
         synchronized (workerLock) {
             connectionGeneration.incrementAndGet();
             long request = selectionEpoch.incrementAndGet();
+            releaseControlsWakeLocked();
             if (handler != null) {
                 Handler closingHandler = handler; HandlerThread closingWorker = worker;
                 closingHandler.post(() -> {
                     if (afterClosed == null && request != selectionEpoch.get()) return;
-                    try { stopInternal(); }
+                    try { stopInternal(request == selectionEpoch.get()); }
                     finally {
                         synchronized (workerLock) {
                             // A concurrent/reentrant start keeps this same FIFO queue.
@@ -512,6 +865,7 @@ public final class OmiBle {
     }
     private void open() {
         if (stopped || selected == null || activeSelection != selectionEpoch.get()) return;
+        if (controlsOnly) synchronized (workerLock) { wakeForControlsLocked(activeSelection); }
         listener.onGap(); frames.reset(); decoder = null;
         // Listener delivery may block while Stop/new selection invalidates this
         // request. Queued cleanup cannot run until open() returns.
@@ -522,7 +876,13 @@ public final class OmiBle {
             listener.onStatus("Connecting to selected Omi · keep wearable nearby");
             if (stopped || selected == null || activeSelection != selectionEpoch.get()) return;
             openedConnections++; negotiatedMtu = -1; diagnosticEvent(Event.OPEN, 0);
-            gattGeneration = connectionGeneration.get();
+            synchronized (workerLock) {
+                nativeLossAt = -1;
+                gattGeneration = connectionGeneration.get();
+            }
+            // autoConnect deliberately deferred: close-on-loss/uncertain-ATT retirement
+            // cancels a native auto-reconnect owner. A Boolean flip would compete with
+            // this generation-fenced direct retry owner, not establish presence recovery.
             gatt = adapter.getRemoteDevice(selected).connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE);
             if (gatt == null) { fail("Cannot create BLE connection", true); return; }
             arm(1);
@@ -557,37 +917,48 @@ public final class OmiBle {
             // Close before retrying; never overlap discovery with uncertain work.
             if (op == 2) fail("Omi MTU negotiation timed out", true, Event.GATT_TIMEOUT);
             else if (op == 7) {
-                if (controlsOnly) { buttonUnavailable(remote, "subscription timed out"); return; }
                 // The optional ATT operation may still be pending natively.
-                quarantineOptional(); buttonUnavailable(remote, "subscription timed out");
+                buttonTransientFailure(remote, "subscription timed out", true);
             }
             else if (op >= 8 && op <= 10) ledFailure(remote,
                 "LED operation timed out; unavailable until next natural reconnect", true);
             else if (op == 11) batteryFailure(remote, true);
             else if (op == 13 || op == 15 || op == 16) hapticFailure(remote, "Vibration timed out; optional controls paused", true);
+            else if (op >= 17 && op <= 26) storageFailure(remote, "Storage timed out; optional controls paused until natural reconnect", true);
             else fail((op == 1 ? "Omi connection" : op == 3 ? "Omi service discovery" : op == 4 ? "Omi audio format check" : "Omi audio subscription") + " timed out", true, Event.GATT_TIMEOUT);
         } };
-        handler.postDelayed(deadline, op == 13 || op == 15 || op == 16 ? 1500 : 15000);
+        handler.postDelayed(deadline, op == 26 ? 120000 : op == 13 || op == 15 || op == 16 ? 1500 : 15000);
     }
     private boolean current(BluetoothGatt remote) { return !stopped && activeSelection == selectionEpoch.get() && remote != null && remote == gatt; }
     private boolean current(BluetoothGatt remote, int op) { return current(remote) && operation == op; }
     private void closeGatt() {
         connectionGeneration.incrementAndGet();
+        synchronized (workerLock) {
+            controlsSubscribedAt = controlsSubscribedGeneration = nativeLossAt = -1;
+            if (buttonWake != null) {
+                try { if (buttonWake.isHeld()) buttonWake.release(); } catch (RuntimeException ignored) {}
+                buttonWake = null;
+            }
+        }
         cancelGestures();
         clearHaptic();
         cancelDeadline(); cancelBatteryPoll(); BluetoothGatt old = gatt; gatt = null; operation = 0;
-        cancelAudioWatch(); audioReady = buttonReady = audioReceived = false;
+        cancelAudioWatch(); audioReady = buttonReady = audioReceived = controlsReady = false;
+        controlsSetupPending = false;
         discoveryRechecked = false;
         codecCharacteristic = audioCharacteristic = buttonCharacteristic = null; pendingDescriptor = null;
         ledCharacteristic = null; ledReadConfirmed = ledQuarantined = false; ledRequested = -1;
         batteryCharacteristic = null;
         if (old != null) { try { old.disconnect(); } catch (RuntimeException ignored) {} try { old.close(); } catch (RuntimeException ignored) {} }
         frames.reset(); decoder = null;
+        resetStorage();
         publishLed(false, false, -1, "LED brightness unknown; read during an existing live connection");
         listener.onBattery(-1);
         listener.onHapticStatus("Connect your Omi before testing notification vibrations");
     }
-    private void stopInternal() {
+    private void stopInternal() { stopInternal(true); }
+    private void stopInternal(boolean releaseRecovery) {
+        if (releaseRecovery) releaseControlsWake();
         lastCloseReason = Event.STOP_OR_REPLACE; diagnosticEvent(lastCloseReason, 0);
         stopped = true; selected = null; stopScan();
         cancelRetry();
@@ -602,33 +973,58 @@ public final class OmiBle {
     }
     private void fail(String status, boolean reconnect, Event cause) {
         lastCloseReason = cause; diagnosticEvent(cause, reconnect ? 1 : 0);
+        synchronized (workerLock) {
+            long endedAt = nativeLossAt >= 0 ? nativeLossAt : SystemClock.elapsedRealtime();
+            if (controlsOnly && buttonReady && controlsSubscribedGeneration == gattGeneration
+                    && controlsSubscribedAt >= 0 && endedAt >= controlsSubscribedAt
+                    && endedAt - controlsSubscribedAt >= CONTROLS_STABLE_MS) { retry = 0; buttonRecoveryFailures = 0; }
+        }
         cancelRetry(); closeGatt(); listener.onGap();
-        if (!stopped && reconnect && selected != null) {
+        if (!stopped && reconnect && selected != null && activeSelection == selectionEpoch.get()) {
             // A native timeout already took ~10s in the observed incident. Do
             // not add another 30s during the initial recovery burst. Bound that
             // burst, then preserve battery during sustained unavailability.
             long delay = retry < 10 ? Math.min(5000L, 1000L << Math.min(retry, 3)) : 30000L;
             if (retry < 10) retry++;
+            final long enqueuedElapsed = SystemClock.elapsedRealtime(), enqueuedUptime = SystemClock.uptimeMillis();
+            final long selection = activeSelection;
+            diagnosticEvent(Event.RETRY_ENQUEUE, retry, " enqueue_elapsed_ms=" + enqueuedElapsed
+                + " enqueue_uptime_ms=" + enqueuedUptime + " requested_delay_ms=" + delay);
             retryTask = new Runnable() { @Override public void run() {
-                if (retryTask != this || stopped || selected == null) return;
+                if (retryTask != this || stopped || selected == null || selection != selectionEpoch.get()) return;
+                long firedElapsed = SystemClock.elapsedRealtime(), firedUptime = SystemClock.uptimeMillis();
+                diagnosticEvent(Event.RETRY_FIRE, retry, " enqueue_elapsed_ms=" + enqueuedElapsed
+                    + " enqueue_uptime_ms=" + enqueuedUptime + " fire_elapsed_ms=" + firedElapsed
+                    + " fire_uptime_ms=" + firedUptime + " requested_delay_ms=" + delay
+                    + " elapsed_slip_ms=" + Math.max(0, firedElapsed-enqueuedElapsed-delay)
+                    + " uptime_slip_ms=" + Math.max(0, firedUptime-enqueuedUptime-delay));
                 retryTask = null; open();
             } };
             handler.postDelayed(retryTask, delay);
-            listener.onStatus(status + "; retry in " + (delay / 1000) + " seconds");
+            listener.onStatus((controlsOnly ? "Controls reconnecting · " : "") + status + "; retry in " + (delay / 1000)
+                + " seconds (requested delay; Android may dispatch later)");
         } else {
+            if (activeSelection == selectionEpoch.get()) releaseControlsWake();
             stopped = true;
             listener.onStatus(status + (controlsOnly ? "; controls disconnected, restart to retry" : "; capture disconnected, restart to retry"));
         }
     }
     private final BluetoothGattCallback callback = new BluetoothGattCallback() {
         @Override public void onConnectionStateChange(BluetoothGatt remote, int status, int state) {
+            final long arrivedAt = SystemClock.elapsedRealtime(), arrivedUptime = SystemClock.uptimeMillis();
             if (status != BluetoothGatt.GATT_SUCCESS || state == BluetoothProfile.STATE_DISCONNECTED) {
                 // Revoke main-queued button actions at native ingress, even while
                 // the worker is busy. An old GATT cannot revoke its replacement.
                 synchronized (workerLock) {
                     long generation = gattGeneration;
-                    if (remote != null && remote == gatt)
-                        connectionGeneration.compareAndSet(generation, generation + 1);
+                    if (remote != null && remote == gatt
+                            && activeSelection == selectionEpoch.get()
+                            && connectionGeneration.compareAndSet(generation, generation + 1)) {
+                        nativeLossAt = arrivedAt;
+                        diagnosticEvent(Event.NATIVE_LOSS_INGRESS, status, " ingress_elapsed_ms=" + arrivedAt
+                            + " ingress_uptime_ms=" + arrivedUptime);
+                        if (controlsOnly) wakeForControlsLocked(activeSelection, arrivedAt);
+                    }
                 }
             }
             postEvent(() -> {
@@ -647,13 +1043,32 @@ public final class OmiBle {
                 catch (RuntimeException e) { fail("Omi MTU negotiation failed", true); }
             }
         }); }
-        @Override public void onMtuChanged(BluetoothGatt remote, int mtu, int status) { postEvent(() -> { if (current(remote, 2)) { negotiatedMtu = status == BluetoothGatt.GATT_SUCCESS ? mtu : -1; discover(remote); } }); }
+        @Override public void onMtuChanged(BluetoothGatt remote, int mtu, int status) {
+            final long token = storageToken;
+            postEvent(() -> {
+                if (current(remote, 2)) { negotiatedMtu = status == BluetoothGatt.GATT_SUCCESS ? mtu : -1; discover(remote); }
+                else if (storageCurrent(remote) && operation == 21 && token == storageToken) {
+                    cancelDeadline();
+                    if (status != BluetoothGatt.GATT_SUCCESS || mtu < OmiStorageProtocol.MIN_INFO_MTU) {
+                        storageFailure(remote, "Storage INFO needs ATT MTU 44 or larger", false); return;
+                    }
+                    negotiatedMtu = mtu;
+                    try { subscribeStorage(remote); }
+                    catch (RuntimeException e) { storageFailure(remote, "Storage subscription submission uncertain", true); }
+                }
+            });
+        }
         @Override public void onServicesDiscovered(BluetoothGatt remote, int status) { postEvent(() -> {
-            if (!current(remote, 3)) return;
+            if (!current(remote, 3) || gattGeneration != connectionGeneration.get()) return;
             try {
                 if (status != BluetoothGatt.GATT_SUCCESS) { fail("Omi service discovery failed", true); return; }
                 if (controlsOnly) {
-                    cancelDeadline(); operation = 6; subscribeButton(remote); return;
+                    cancelDeadline(); operation = 6; controlsReady = true; controlsSetupPending = true;
+                    listener.onStorageState(storageState());
+                    if (!current(remote, 6)) return;
+                    // Mandatory standby input must not queue behind an optional BAS
+                    // request that can hang and quarantine the shared ATT lane.
+                    subscribeButton(remote); return;
                 }
                 BluetoothGattService service = remote.getService(SERVICE);
                 if (service == null || service.getCharacteristic(CODEC) == null || service.getCharacteristic(AUDIO) == null) {
@@ -674,7 +1089,12 @@ public final class OmiBle {
         @Override public void onCharacteristicRead(BluetoothGatt remote, BluetoothGattCharacteristic characteristic, byte[] value, int status) {
             if (characteristic != null) characteristicRead(remote, characteristic, value == null ? null : value.clone(), status);
         }
-        @Override public void onCharacteristicWrite(BluetoothGatt remote, BluetoothGattCharacteristic characteristic, int status) { postEvent(() -> {
+        @Override public void onCharacteristicWrite(BluetoothGatt remote, BluetoothGattCharacteristic characteristic, int status) {
+            final long token = storageToken;
+            postEvent(() -> {
+            if (characteristic != null && STORAGE_DATA.equals(characteristic.getUuid())) {
+                if (token == storageToken) storageWritten(remote, characteristic, status); return;
+            }
             if (characteristic != null && HAPTIC.equals(characteristic.getUuid())) {
                 hapticWritten(remote, characteristic, status); return;
             }
@@ -686,31 +1106,55 @@ public final class OmiBle {
                 if (!remote.readCharacteristic(ledCharacteristic)) ledFailure(remote, "LED readback rejected; brightness unconfirmed", false);
             } catch (RuntimeException e) { ledFailure(remote, "LED readback failed; unavailable until next natural reconnect", true); }
         }); }
-        @Override public void onDescriptorWrite(BluetoothGatt remote, BluetoothGattDescriptor descriptor, int status) { postEvent(() -> {
+        @Override public void onDescriptorWrite(BluetoothGatt remote, BluetoothGattDescriptor descriptor, int status) {
+            final long token = storageToken;
+            postEvent(() -> {
+            if (descriptor != null && descriptor.getCharacteristic() != null && STORAGE_DATA.equals(descriptor.getCharacteristic().getUuid())) {
+                if (token == storageToken) storageDescriptorWritten(remote, descriptor, status); return;
+            }
             // Both descriptors have UUID 0x2902: match the actual pending target,
             // not just its UUID, and never accept an earlier connection's ack.
-            if (!current(remote) || descriptor == null || descriptor != pendingDescriptor || !CCC.equals(descriptor.getUuid())) return;
+            if (!current(remote) || gattGeneration != connectionGeneration.get()
+                    || descriptor == null || descriptor != pendingDescriptor || !CCC.equals(descriptor.getUuid())) return;
             if (!controlsOnly && operation == 5) {
                 if (status != BluetoothGatt.GATT_SUCCESS) { fail("Omi notification subscription failed", true); return; }
                 cancelDeadline(); pendingDescriptor = null; operation = 6;
                 audioReady = true; armAudioWatch(); subscribeButton(remote);
+                if (current(remote)) listener.onStorageState(storageState());
             } else if (operation == 7) {
-                if (status != BluetoothGatt.GATT_SUCCESS) { buttonUnavailable(remote, "subscription rejected"); return; }
+                buttonCccAt = SystemClock.elapsedRealtime(); buttonCccGeneration = gattGeneration; buttonCccStatus = status;
+                diagnosticEvent(Event.BUTTON_CCC, status);
+                if (status != BluetoothGatt.GATT_SUCCESS) { buttonTransientFailure(remote, "subscription rejected", false); return; }
                 cancelDeadline(); pendingDescriptor = null; operation = 6; buttonReady = true;
+                synchronized (workerLock) {
+                    if (controlsOnly && gattGeneration == connectionGeneration.get()) {
+                        controlsSubscribedAt = SystemClock.elapsedRealtime();
+                        controlsSubscribedGeneration = gattGeneration;
+                    }
+                }
+                if (controlsOnly && !controlsSetupComplete(remote)) return;
                 listener.onStatus(streamStatus() + "; button controls ready");
-                scheduleBattery(remote, 1000L);
+                if (controlsOnly) finishControlsSetup(remote);
+                else scheduleBattery(remote, 1000L);
             }
         }); }
         @Override public void onCharacteristicChanged(BluetoothGatt remote, BluetoothGattCharacteristic characteristic) {
             if (characteristic == null) return;
-            byte[] value = characteristic.getValue(); if (value != null) packet(remote, characteristic, value.clone());
+            byte[] value = characteristic.getValue();
+            if (value != null || STORAGE_DATA.equals(characteristic.getUuid())) packet(remote, characteristic, value == null ? null : value.clone());
         }
-        @Override public void onCharacteristicChanged(BluetoothGatt remote, BluetoothGattCharacteristic characteristic, byte[] value) { if (value != null) packet(remote, characteristic, value.clone()); }
+        @Override public void onCharacteristicChanged(BluetoothGatt remote, BluetoothGattCharacteristic characteristic, byte[] value) {
+            if (value != null || (characteristic != null && STORAGE_DATA.equals(characteristic.getUuid())))
+                packet(remote, characteristic, value == null ? null : value.clone());
+        }
     };
     private void characteristicRead(BluetoothGatt remote, BluetoothGattCharacteristic characteristic, byte[] value, int status) {
         if (LED.equals(characteristic.getUuid())) ledRead(remote, characteristic, value, status);
         else if (BATTERY.equals(characteristic.getUuid())) batteryRead(remote, characteristic, value, status);
         else if (FEATURES.equals(characteristic.getUuid())) hapticFeaturesRead(remote, characteristic, value, status);
+        else if (MODEL.equals(characteristic.getUuid()) || FIRMWARE.equals(characteristic.getUuid())
+                || HARDWARE.equals(characteristic.getUuid()) || STORAGE_STATUS.equals(characteristic.getUuid()))
+            storageRead(remote, characteristic, value, status);
         else codecRead(remote, characteristic, value, status);
     }
     private void recheckDiscovery(BluetoothGatt remote, String reason) {
@@ -731,7 +1175,7 @@ public final class OmiBle {
     }
     private void discover(BluetoothGatt remote) {
         if (!current(remote)) return;
-        listener.onStatus(controlsOnly ? "Bluetooth linked · discovering Omi button service"
+        listener.onStatus(controlsOnly ? "Bluetooth linked · discovering Omi battery and controls"
             : "Bluetooth linked · discovering Omi audio service");
         if (!current(remote)) return; // Stop/new selection during listener delivery.
         try { arm(3); if (!remote.discoverServices()) fail("Cannot discover Omi services", true); }
@@ -762,7 +1206,7 @@ public final class OmiBle {
     }); }
     private void subscribeButton(BluetoothGatt remote) {
         if (!current(remote, 6)) return;
-        // Capture completes audio CCC first; controls-only starts here directly.
+        // Capture completes audio CCC first; standby completes button CCC before BAS.
         // Do NOT read button state: stock firmware retains the last press value.
         buttonReady = false;
         try {
@@ -772,29 +1216,49 @@ public final class OmiBle {
                 buttonUnavailable(remote, "not supported by this firmware"); return;
             }
             BluetoothGattDescriptor ccc = buttonCharacteristic.getDescriptor(CCC);
-            if (ccc == null || !remote.setCharacteristicNotification(buttonCharacteristic, true)) {
-                buttonUnavailable(remote, "notifications unavailable"); return;
+            if (ccc == null) { buttonUnavailable(remote, "notifications unavailable: CCC missing"); return; }
+            if (!remote.setCharacteristicNotification(buttonCharacteristic, true)
+                    || !ccc.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)) {
+                buttonTransientFailure(remote, "cannot prepare notifications", false); return;
             }
-            ccc.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE); pendingDescriptor = ccc; arm(7);
+            pendingDescriptor = ccc; arm(7);
             listener.onStatus(streamStatus() + "; enabling button controls");
-            if (current(remote, 7) && !remote.writeDescriptor(ccc)) buttonUnavailable(remote, "cannot enable notifications");
-        } catch (SecurityException e) { fail("BLE connection permission denied", false); }
-        catch (RuntimeException e) { quarantineOptional(); buttonUnavailable(remote, "subscription failed"); }
+            if (current(remote, 7) && !remote.writeDescriptor(ccc)) buttonTransientFailure(remote, "cannot enable notifications", false);
+        } catch (SecurityException e) {
+            if (controlsOnly) fail("BLE connection permission denied", false);
+            else buttonTransientFailure(remote, "subscription permission denied", true);
+        }
+        catch (RuntimeException e) { buttonTransientFailure(remote, "subscription failed", true); }
+    }
+    private void buttonTransientFailure(BluetoothGatt remote, String reason, boolean uncertain) {
+        if (!current(remote)) return;
+        if (controlsOnly) {
+            // Never re-use uncertain ATT, and never spin indefinitely on CCC failure.
+            boolean retryButton = ++buttonRecoveryFailures <= MAX_BUTTON_RECOVERY_RETRIES;
+            fail("Button controls degraded (" + reason + ")", retryButton,
+                uncertain ? Event.GATT_TIMEOUT : Event.FAILURE);
+        } else {
+            // Healthy capture wins over optional controls; preserve its stream/watchdog.
+            if (uncertain) quarantineOptional();
+            buttonUnavailable(remote, reason);
+        }
     }
     private void buttonUnavailable(BluetoothGatt remote, String reason) {
         if (!current(remote)) return;
-        if (controlsOnly) { fail("Omi button controls unavailable (" + reason + ")", true); return; }
         cancelDeadline(); pendingDescriptor = null; operation = 6; buttonReady = false;
         if (buttonCharacteristic != null) {
             try { remote.setCharacteristicNotification(buttonCharacteristic, false); } catch (RuntimeException ignored) {}
         }
         buttonCharacteristic = null;
-        listener.onStatus(streamStatus() + "; button controls unavailable (" + reason + ")");
-        scheduleBattery(remote, 1000L);
-        // No reconnect, audio gap, or audio watchdog reset for optional failure.
+        if (controlsOnly && !controlsSetupComplete(remote)) return;
+        listener.onStatus(streamStatus() + "; button controls unavailable (" + reason + ")"
+            + (controlsOnly ? "; controls degraded" : ""));
+        if (controlsOnly) finishControlsSetup(remote);
+        else scheduleBattery(remote, 1000L);
+        // Known unsupported buttons never reconnect; BAS remains independently usable.
     }
     private String streamStatus() {
-        if (controlsOnly) return "Omi connected: controls only (not recording)";
+        if (controlsOnly) return buttonReady ? "Omi connected: standby (not recording)" : "Bluetooth linked: standby (not recording)";
         return audioReceived ? "Omi connected: receiving audio · local transcription active"
             : "Omi connected: waiting for first audio";
     }
@@ -811,11 +1275,113 @@ public final class OmiBle {
         } };
         handler.postDelayed(audioDeadline, timeout);
     }
+    private void releaseControlsWake() { synchronized (workerLock) { releaseControlsWakeLocked(); } }
+    private void releaseControlsWakeLocked() {
+        if (controlsWakeExpiry != null && handler != null) handler.removeCallbacks(controlsWakeExpiry);
+        controlsWakeExpiry = null;
+        android.os.PowerManager.WakeLock lease = controlsRecoveryWake;
+        controlsRecoveryWake = null;
+        if (lease != null) {
+            try { if (lease.isHeld()) lease.release(); } catch (RuntimeException ignored) { }
+            diagnosticEvent(Event.CONTROLS_WAKE_RELEASE, 0);
+        }
+        // Do NOT reset the elapsed deadline or cooldown when a GATT is retired.
+    }
+    /** Called only under workerLock at selection/native-loss ingress or direct open. */
+    private void wakeForControlsLocked(long selection) { wakeForControlsLocked(selection, SystemClock.elapsedRealtime()); }
+    private void wakeForControlsLocked(long selection, long arrivedAt) {
+        if (selection != selectionEpoch.get() || handler == null) return;
+        long now = SystemClock.elapsedRealtime();
+        if (now >= controlsWakeUntil) {
+            releaseControlsWakeLocked();
+            if (arrivedAt < controlsWakeNextAllowed) return;
+            controlsWakeUntil = arrivedAt + CONTROLS_WAKE_BUDGET_MS;
+            controlsWakeNextAllowed = controlsWakeUntil + CONTROLS_WAKE_COOLDOWN_MS;
+            controlsWakeAttemptUntil = -1;
+        }
+        if (controlsRecoveryWake != null || controlsWakeAttemptUntil == controlsWakeUntil) return;
+        controlsWakeAttemptUntil = controlsWakeUntil;
+        android.os.PowerManager.WakeLock lease = null;
+        try {
+            android.os.PowerManager power = (android.os.PowerManager) context.getSystemService(Context.POWER_SERVICE);
+            if (power == null) { diagnosticEvent(Event.CONTROLS_WAKE_UNAVAILABLE, 0); return; }
+            lease = power.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "nottheomi:controls-recovery");
+            lease.setReferenceCounted(false);
+            controlsRecoveryWake = lease;
+            // Every acquisition uses the original elapsed deadline. Platform timeout
+            // is the fallback if our worker stalls, not a wall-time recovery promise.
+            long remaining = controlsWakeUntil - SystemClock.elapsedRealtime();
+            if (remaining <= 0) { releaseControlsWakeLocked(); return; }
+            lease.acquire(remaining);
+            if (selection != selectionEpoch.get() || controlsRecoveryWake != lease || handler == null
+                    || SystemClock.elapsedRealtime() >= controlsWakeUntil) {
+                if (lease.isHeld()) lease.release();
+                if (controlsRecoveryWake == lease) controlsRecoveryWake = null;
+                return;
+            }
+            diagnosticEvent(Event.CONTROLS_WAKE_START, 0, " budget_deadline_elapsed_ms=" + controlsWakeUntil
+                + " cooldown_until_elapsed_ms=" + controlsWakeNextAllowed + " requested_lease_ms=" + remaining);
+            final android.os.PowerManager.WakeLock acquired = lease;
+            controlsWakeExpiry = new Runnable() { @Override public void run() {
+                synchronized (workerLock) {
+                    if (controlsWakeExpiry != this || controlsRecoveryWake != acquired) return;
+                    long left = controlsWakeUntil - SystemClock.elapsedRealtime();
+                    if (left > 0 && handler != null) { handler.postDelayed(this, left); return; }
+                    releaseControlsWakeLocked();
+                }
+            } };
+            handler.postDelayed(controlsWakeExpiry, Math.max(0, controlsWakeUntil-SystemClock.elapsedRealtime()));
+        } catch (RuntimeException e) {
+            if (lease != null) try { if (lease.isHeld()) lease.release(); } catch (RuntimeException ignored) { }
+            if (controlsRecoveryWake == lease) controlsRecoveryWake = null;
+            diagnosticEvent(Event.CONTROLS_WAKE_UNAVAILABLE, 0);
+        }
+    }
+    /** Success permits a later loss to use only the remainder of the same burst. */
+    private boolean controlsSetupComplete(BluetoothGatt remote) {
+        synchronized (workerLock) {
+            // Stop/reselection can cross worker callback cleanup. Never let the
+            // old CCC outcome release the new selection's ingress lease.
+            if (!current(remote) || gattGeneration != connectionGeneration.get()) return false;
+            releaseControlsWakeLocked(); controlsWakeAttemptUntil = -1;
+            return true;
+        }
+    }
+
+    private void wakeForButton(BluetoothGatt remote, BluetoothGattCharacteristic characteristic, byte[] value,
+            long generation, long arrivedAt, long arrivedUptime) {
+        synchronized (workerLock) {
+            // Check exact subscribed identity and generation before power side effects.
+            // stop()/select() invalidate the generation under this same monitor.
+            if (handler == null || remote == null || remote != gatt || !buttonReady
+                    || characteristic != buttonCharacteristic || generation != connectionGeneration.get()
+                    || ButtonEvent.decode(value) == ButtonEvent.NONE) return;
+            buttonIngressPackets.incrementAndGet(); lastButtonIngressAt.set(arrivedAt);
+            lastButtonIngressUptime = arrivedUptime; lastButtonIngressGeneration = generation;
+            try {
+                if (buttonWake == null) {
+                    android.os.PowerManager power = (android.os.PowerManager)context.getSystemService(Context.POWER_SERVICE);
+                    if (power == null) return;
+                    buttonWake = power.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "nottheomi:button");
+                    buttonWake.setReferenceCounted(false);
+                }
+                // Android's own timeout bounds this even if our worker stops dispatching.
+                buttonWake.acquire(5000L);
+            } catch (RuntimeException unavailable) { /* Keep existing foreground controls usable. */ }
+        }
+    }
     private void packet(BluetoothGatt remote, BluetoothGattCharacteristic characteristic, byte[] value) {
         long generation = gattGeneration;
-        long arrivedAt = SystemClock.elapsedRealtime();
+        long token = storageToken;
+        if (characteristic != null && STORAGE_DATA.equals(characteristic.getUuid())) {
+            postEvent(() -> storageNotification(remote, characteristic, value, token, generation)); return;
+        }
+        long arrivedAt = SystemClock.elapsedRealtime(), arrivedUptime = SystemClock.uptimeMillis();
         long configuration = characteristic != null && BUTTON.equals(characteristic.getUuid())
             ? listener.buttonConfigurationGeneration() : -1;
+        // Snapshot ingress before a synchronous power-service call can block:
+        // an old press must not inherit a new mapping or a later gesture clock.
+        wakeForButton(remote, characteristic, value, generation, arrivedAt, arrivedUptime);
         // Before worker dispatch: distinguish ingress from worker/decode stalls.
         // No diagnostic IO or allocation per packet; never keep packet contents.
         if (remote != null && remote == gatt && characteristic != null && AUDIO.equals(characteristic.getUuid())) {
@@ -826,7 +1392,7 @@ public final class OmiBle {
         if (buttonReady && characteristic == buttonCharacteristic) {
             int event = ButtonEvent.decode(value);
             if (event != ButtonEvent.NONE && generation == connectionGeneration.get()) {
-                if (controlsOnly) retry = 0; // A fresh button, not CCC ack, proves controls life.
+                if (controlsOnly) { retry = 0; buttonRecoveryFailures = 0; } // Fresh input proves controls life.
                 dispatchTap(remote, event, generation, configuration, arrivedAt);
             }
             return; // Buttons never refresh the audio watchdog.

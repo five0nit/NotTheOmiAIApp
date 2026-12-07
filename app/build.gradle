@@ -1,15 +1,15 @@
 plugins { id 'com.android.application' }
 android {
  namespace 'app.nottheomi.ai'
- compileSdk 34
+ compileSdk 36
  useLibrary 'android.test.runner'
  useLibrary 'android.test.base'
  defaultConfig {
-  applicationId 'app.nottheomi.ai'
+  applicationId project.hasProperty('stabilityAcceptance') ? 'app.nottheomi.ai.speechtest' : (project.hasProperty('soundboardAcceptance') ? 'app.nottheomi.ai.ttsacceptance' : 'app.nottheomi.ai')
   minSdk 26
   targetSdk 34
-  versionCode 20
-  versionName '0.4.13'
+  versionCode 36
+  versionName '0.4.29'
   testInstrumentationRunner 'android.test.InstrumentationTestRunner'
   // ABI splits alone do not filter transitive AAR libraries from universal APKs.
   ndk { abiFilters 'arm64-v8a', 'x86_64' }
@@ -29,6 +29,9 @@ android {
 // Offline Whisper JNI libraries and pinned weights are prepared by scripts/prepare_whisper.py
 // and scripts/build_whisper.py. No networking or remote inference runtime.
 dependencies {
+ // Public, SHA-256 locked artifacts prepared by scripts/prepare_diarization.py.
+ // File dependencies avoid runtime downloads and unpinned transitive resolution.
+ implementation files('libs/sherpa-onnx-2.0.1.aar', 'libs/kotlin-stdlib-2.2.0.jar')
  implementation 'com.alphacephei:vosk-android:0.3.75@aar'
  implementation 'net.java.dev.jna:jna:5.18.1@aar'
 }

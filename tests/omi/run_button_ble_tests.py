@@ -16,7 +16,7 @@ SOURCES = {
     'android/annotation/SuppressLint.java': '''
         package android.annotation; public @interface SuppressLint { String[] value(); }
     ''',
-    'android/os/SystemClock.java': 'package android.os; public class SystemClock { public static long elapsedRealtime(){return Handler.elapsed();}}',
+    'android/os/SystemClock.java': 'package android.os; public class SystemClock { public static long elapsedRealtime(){return Handler.elapsed();} public static long uptimeMillis(){return Handler.uptime();}}',
     'android/os/Looper.java': '''
         package android.os;
         public final class Looper {
@@ -39,7 +39,8 @@ SOURCES = {
         package android.os;
         import java.util.*;
         public final class Handler {
-            private static long now, sequence;
+            private static long now, sequence, slept;
+            public static Runnable beforeRemove;
             private record Entry(long when, long order, Handler owner, Runnable task) {}
             private static final PriorityQueue<Entry> queue = new PriorityQueue<>(
                 Comparator.comparingLong(Entry::when).thenComparingLong(Entry::order));
@@ -47,13 +48,20 @@ SOURCES = {
             public Looper getLooper() { return Looper.getMainLooper(); }
             public boolean post(Runnable r) { return postDelayed(r, 0); }
             public boolean postDelayed(Runnable r, long delay) { queue.add(new Entry(now + delay, sequence++, this, r)); return true; }
-            public void removeCallbacks(Runnable r) { queue.removeIf(e -> e.owner == this && e.task == r); }
+            public void removeCallbacks(Runnable r) {
+                Runnable hook = beforeRemove; beforeRemove = null;
+                if (hook != null) hook.run();
+                queue.removeIf(e -> e.owner == this && e.task == r);
+            }
             public void removeCallbacksAndMessages(Object token) {
                 if (token != null) throw new UnsupportedOperationException("fixture supports untagged callbacks only");
                 queue.removeIf(e -> e.owner == this);
             }
-            public static long elapsed() { return now; }
-            public static void reset() { queue.clear(); now = sequence = 0; }
+            public static long elapsed() { return now + slept; }
+            public static long uptime() { return now; }
+            public static void reset() { queue.clear(); now = sequence = slept = 0; beforeRemove = null; }
+            // Deep sleep advances elapsedRealtime, not Handler uptime deadlines.
+            public static void sleep(long ms) { if (ms < 0) throw new IllegalArgumentException(); slept += ms; }
             public static void drain() { advance(0); }
             public static void elapseWithoutDispatch(long ms) { now += ms; }
             public static void advance(long ms) {
@@ -70,13 +78,47 @@ SOURCES = {
         package android.os; import java.util.UUID;
         public final class ParcelUuid { public ParcelUuid(UUID u) {} }
     ''',
+    'android/os/PowerManager.java': '''
+        package android.os; import java.util.*;
+        public class PowerManager {
+            public static final int PARTIAL_WAKE_LOCK = 1;
+            public final List<WakeLock> locks = new ArrayList<>();
+            public boolean denied; public int acquisitions; public Runnable beforeAcquire;
+            public WakeLock newWakeLock(int level, String tag) {
+                if (level != PARTIAL_WAKE_LOCK) throw new AssertionError("screen must stay off");
+                WakeLock lock = new WakeLock(tag); locks.add(lock); return lock;
+            }
+            public boolean held() { return locks.stream().anyMatch(WakeLock::isHeld); }
+            public int acquisitions(String tag) { return locks.stream().filter(l -> tag.equals(l.tag)).mapToInt(l -> l.acquisitions).sum(); }
+            public boolean held(String tag) { return locks.stream().anyMatch(l -> tag.equals(l.tag) && l.isHeld()); }
+            public class WakeLock {
+                public final String tag; public int acquisitions, releases;
+                WakeLock(String tag) { this.tag = tag; }
+                private boolean held; public long until;
+                public void setReferenceCounted(boolean enabled) {
+                    if (enabled) throw new AssertionError("bounded renewable lease expected");
+                }
+                public void acquire(long timeout) {
+                    if (beforeAcquire != null) beforeAcquire.run();
+                    if (denied) throw new SecurityException("fixture denied");
+                    long limit = "nottheomi:button".equals(tag) ? 5000 : 60000;
+                    if (!"nottheomi:button".equals(tag) && !"nottheomi:controls-recovery".equals(tag)) throw new AssertionError("unexpected wake owner: " + tag);
+                    if (timeout <= 0 || timeout > limit) throw new AssertionError("bounded per-owner lease");
+                    PowerManager.this.acquisitions++; acquisitions++; held = true; until = Handler.elapsed() + timeout;
+                }
+                public boolean isHeld() { return held && Handler.elapsed() < until; }
+                public void release() { releases++; held = false; }
+            }
+        }
+    ''',
     'android/content/Context.java': '''
         package android.content; import android.bluetooth.*;
         public class Context {
-            public static final String BLUETOOTH_SERVICE = "bluetooth";
+            public static final String BLUETOOTH_SERVICE = "bluetooth", POWER_SERVICE = "power";
             public final BluetoothAdapter adapter = new BluetoothAdapter();
+            public final android.os.PowerManager power = new android.os.PowerManager();
             public Context getApplicationContext() { return this; }
-            public Object getSystemService(String name) { return new BluetoothManager(adapter); }
+            public Object getSystemService(String name) { return POWER_SERVICE.equals(name) ? power : new BluetoothManager(adapter); }
         }
     ''',
     'android/bluetooth/BluetoothManager.java': '''
@@ -109,6 +151,7 @@ SOURCES = {
             public String getAddress() { return "AA:BB:CC:DD:EE:FF"; }
             public BluetoothGatt connectGatt(Context c, boolean auto, BluetoothGattCallback callback, int transport) {
                 if (adapter.beforeConnect != null) adapter.beforeConnect.run();
+                if (auto) throw new AssertionError("native autoConnect is explicitly deferred; direct retry is sole owner");
                 adapter.connections++; adapter.next.callback = callback; return adapter.next;
             }
         }
@@ -280,7 +323,7 @@ def main():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(textwrap.dedent(text))
             stubs.append(path)
-        production = [src / 'app/nottheomi/ai/OmiBle.java', src / 'app/nottheomi/ai/ButtonEvent.java', src / 'app/nottheomi/ai/ButtonGestures.java', src / 'app/nottheomi/ai/HapticPatterns.java']
+        production = [src / 'app/nottheomi/ai/OmiBle.java', src / 'app/nottheomi/ai/OmiStorageProtocol.java', src / 'app/nottheomi/ai/ButtonEvent.java', src / 'app/nottheomi/ai/ButtonGestures.java', src / 'app/nottheomi/ai/HapticPatterns.java']
         production += sorted((src / 'org/concentus').glob('*.java'))
         subprocess.run(['javac', '-d', str(work), *map(str, stubs), *map(str, production),
                         str(ROOT / 'tests/omi/ButtonBleTest.java')], check=True, timeout=120)

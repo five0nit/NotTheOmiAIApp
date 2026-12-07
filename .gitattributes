@@ -1,0 +1,2 @@
+# Preserve upstream license and provenance text byte for byte.
+app/src/main/assets/licenses/** -whitespace

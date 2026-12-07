@@ -7,7 +7,7 @@ Example using JDK17 and the existing SDK:
 ```sh
 export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
 export PATH="$JAVA_HOME/bin:$PATH"
-SDK="${ANDROID_SDK_ROOT:?Set ANDROID_SDK_ROOT to your Android SDK}"
+SDK="$ANDROID_SDK_ROOT"
 WORK=$(mktemp -d /tmp/hermes-verify-ui-XXXXXX)
 mkdir -p "$WORK/classes" "$WORK/dex"
 javac --release 8 -cp "$SDK/platforms/android-34/android.jar" \

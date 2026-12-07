@@ -1,0 +1,5 @@
+# Synthetic voice references
+
+The four WAVs in `assets/voices/` are original fictional reference voices generated offline using Qwen3-TTS VoiceDesign. No human reference recording was used. These are voice-conditioning inputs for user-triggered text-to-speech, not soundboard clips. The app does not bundle or run Qwen3-TTS. The bundled filenames and exact SHA-256 values are in `synthetic-references-manifest.json`; `deep_male.wav` is the packaged name of the deep-narrator render.
+
+Generation source: [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS/tree/022e286b98fbec7e1e916cb940cdf532cd9f488e), `qwen-tts==0.1.1`, Apache-2.0. Generation model: [Qwen3-TTS-12Hz-1.7B-VoiceDesign](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign/tree/5ecdb67327fd37bb2e042aab12ff7391903235d3), Apache-2.0 as declared by its pinned model card, with no separate model-repository license file. The code licence and pinned model card are retained here. Render names in the manifest identify provenance, not additional files in the app. Human audition approval is not claimed.
